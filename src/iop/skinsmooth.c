@@ -992,9 +992,13 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->blemish = p->blemish;
   d->skingate = p->skingate;
   d->protect = p->protect;
-  // the slider is a 0..100 percentage; the filter wants log2-luminance
-  // variance: 0 -> 1e-3 (blur everything), 100 -> 1e-1 (barely smooth)
-  d->edge_eps = 0.001f * powf(10.0f, p->edge / 50.0f);
+  // the slider is a 0..100 percentage; the filter wants a log2-luminance
+  // variance floor. a = cov/(cov+eps), so a SMALLER eps keeps more
+  // edges: edge 0 -> 0.1 (smooth across boundaries), edge 100 -> 1e-4
+  // (hold any covariance as structure). the mapping used to run the
+  // other way, which is why the slider only did anything at the very
+  // top of its range and the default 50 already sat at the inert end.
+  d->edge_eps = 0.1f * powf(0.001f, p->edge / 100.0f);
   d->texture = p->texture;
   d->spot = p->spot;
 

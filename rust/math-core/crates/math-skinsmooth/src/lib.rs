@@ -369,16 +369,15 @@ pub fn skinsmooth_process(
     let spot_amt = (spot / 100.0).clamp(0.0, 1.0);
 
     if spot_amt > 0.0 {
-        // surround reference: a wide box mean is contaminated at the
-        // rim of the blob (the window still covers damaged pixels), so
-        // the repair target varies with position -- that variation is
-        // what made the blend ramp non-monotonic at the border. build a
-        // ring reference instead: mean over the wide window MINUS the
-        // narrow-window share, i.e. the average over the annulus that
-        // excludes the blob's own pixels. two box passes, no extra cost
-        // class beyond what the pyramid idea (ABPN) already implies.
-        let ref_rad = (rad * 4).max(8);
-        let core_rad = rad.max(2);
+        // DETECTION SCALE IS FIXED in full-resolution pixels: a mole's
+        // physical size does not depend on the zoom level or on the
+        // smoothing radius, so neither may the window. tying it to `rad`
+        // made the darkroom preview and the export detect different sets
+        // of blobs (the user-visible bug: zooming changed the result).
+        // gscale maps the constant onto the current roi.
+        let det_rad = ((12.0 * gscale).round() as usize).max(2);
+        let ref_rad = (det_rad * 4).max(8);
+        let core_rad = det_rad;
         let mut wide = low.clone();
         box_mean_4ch(&mut wide, iw, ih, ref_rad, 1);
         let mut core = low.clone();
@@ -397,6 +396,32 @@ pub fn skinsmooth_process(
             }
         }
         spot_surround = Some(surround.clone());
+
+        // CROSS-SCALE TREND (the discrimination from Liu et al., JCST
+        // 2009: pores and blemishes differ by how energy moves across
+        // scales). a compact pigment blob keeps the same deviation when
+        // measured against a much larger annulus -- both rings are pure
+        // skin, so the target does not change. broad face shading does
+        // the opposite: a small annulus sits inside the highlighted
+        // region and sees almost no deviation, a large one reaches the
+        // darker surround and sees a lot. requiring the deviation NOT
+        // to grow with scale is what separates the two, and it is the
+        // check the previous version lacked (a whole cheek qualified as
+        // one giant "spot" and got pulled to its own mean).
+        let ref_rad_l = ref_rad * 3;
+        let mut wide_l = low.clone();
+        box_mean_4ch(&mut wide_l, iw, ih, ref_rad_l, 1);
+        let mut surround_l = vec![0.0f32; np * 4];
+        {
+            let wl_area = ((2 * ref_rad_l + 1) * (2 * ref_rad_l + 1)) as f32;
+            let c_area = ((2 * core_rad + 1) * (2 * core_rad + 1)) as f32;
+            let denom = (wl_area - c_area).max(1.0);
+            for k in 0..np * 4 {
+                surround_l[k] = ((wide_l[k] * wl_area - core[k] * c_area) / denom)
+                    .max(-8.0)
+                    .min(8.0);
+            }
+        }
         // coherent-blob test: a pigment spot is a compact region, its
         // deviation from the surround must persist across a small
         // neighbourhood; isolated single-pixel deviations are texture
@@ -440,9 +465,13 @@ pub fn skinsmooth_process(
         // its surround; skin shading stays under ~0.10 across a 4x-radius
         // window. the speck discriminator is the FILL RATIO -- what
         // fraction of the coherence window carries the deviation: a blob
-        // fills tens of percent, a lone pixel a fraction of one percent
-        let dev_thresh = 0.10f32;
+        // fills tens of percent, a lone pixel a fraction of one percent.
+        // the trend cap rejects anything whose deviation GROWS at the
+        // larger scale (broad shading), and it is generous (1.25x) so a
+        // soft-edged mole still passes.
+        let dev_thresh = 0.12f32;
         let fill_min = 0.08f32;
+        let trend_max = 1.25f32;
         let pr = (protect / 100.0).clamp(0.0, 1.0);
         let sg = (skingate / 100.0).clamp(0.0, 1.0);
         for y in 0..height {
@@ -455,6 +484,14 @@ pub fn skinsmooth_process(
                 if d < dev_thresh { continue; }
                 let fill = dev_coherent[k] / (d + 1e-6);
                 if fill < fill_min { continue; }
+                // cross-scale trend: the deviation must not grow when the
+                // reference ring moves three times further out
+                let dl = (&low[4 * k..4 * k + 3])
+                    .iter()
+                    .zip(&surround_l[4 * k..4 * k + 3])
+                    .map(|(a, b)| a - b)
+                    .fold(0.0f32, |acc: f32, v: f32| acc.max(v.abs()));
+                if dl > d * trend_max { continue; }
                 // ramp: full repair at 2x the deviation threshold, full
                 // at 2x the fill floor; a real blob saturates both
                 let wgt = ((d - dev_thresh) / dev_thresh).clamp(0.0, 1.0)
@@ -482,6 +519,17 @@ pub fn skinsmooth_process(
         // comes from the annulus surround reference, which is already
         // free of the blob's own pixels, so the ramp is monotonic at the
         // border without any extra pass
+        //
+        // SAFETY VALVE: if the detector claims more than 2% of the frame
+        // it is describing shading, not moles. scale everything down
+        // proportionally rather than letting a mis-detection rework the
+        // whole face (the failure mode the user hit at spot 50).
+        let claimed = spot_w.iter().filter(|w| **w > 0.05).count();
+        let cap = (np / 50).max(64);
+        if claimed > cap {
+            let k2 = cap as f32 / claimed as f32;
+            for w in spot_w.iter_mut() { *w *= k2; }
+        }
     }
 
     // structure gate: the low band's gradient separates coherent
@@ -1278,6 +1326,99 @@ mod tests {
                         "non-monotonic ramp at x={}: v={:.5} prev={:.5}", x, v, prev);
             }
             prev = v;
+        }
+    }
+
+    #[test]
+    fn spot_rejects_broad_face_shading() {
+        // a smooth luminance ramp across the face (the cheek situation
+        // the user hit: spot 50 reworked the whole cheek). no compact
+        // pigment blob exists, so the pass must do nothing.
+        let (w, h) = (240usize, 180usize);
+        let mut inp = vec![0.0f32; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                // ~0.5 stop ramp left-to-right plus a soft vertical falloff
+                let t = x as f32 / w as f32;
+                let v = 0.32f32 * (1.0 - 0.35 * t) * (1.0 - 0.15 * (y as f32 / h as f32));
+                for c in 0..3 { inp[4 * (y * w + x) + c] = v; }
+                inp[4 * (y * w + x) + 3] = 1.0;
+            }
+        }
+        let mut out = vec![0.0f32; w * h * 4];
+        skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 0.0, 50.0, 0.0,
+                           0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 100.0);
+        // with strength 0 the only thing that could move pixels is spot
+        let mut moved = 0;
+        for k in 0..w * h {
+            if (out[4 * k] - inp[4 * k]).abs() > 1e-4 { moved += 1; }
+        }
+        assert_eq!(moved, 0, "spot reworked {} px of pure face shading", moved);
+    }
+
+    #[test]
+    fn spot_detection_is_scale_invariant() {
+        // the same mole rendered at 1x and at half scale (as a preview
+        // roi would be) must be found in both, in proportion.
+        let build = |scale: f32| -> (usize, usize, Vec<f32>, usize) {
+            let w = (320.0 * scale) as usize;
+            let h = (240.0 * scale) as usize;
+            let base = 0.30f32;
+            let mut inp = vec![0.0f32; w * h * 4];
+            for k in 0..w * h {
+                for c in 0..3 { inp[4 * k + c] = base; }
+                inp[4 * k + 3] = 1.0;
+            }
+            // a blob whose PHYSICAL size is constant: 28 px at 1x
+            let r = (14.0 * scale) as usize;
+            let (cx, cy) = (w / 2, h / 2);
+            for y in cy.saturating_sub(r)..(cy + r).min(h) {
+                for x in cx.saturating_sub(r)..(cx + r).min(w) {
+                    for c in 0..3 { inp[4 * (y * w + x) + c] = base * 0.62; }
+                }
+            }
+            (w, h, inp, r)
+        };
+        for scale in [1.0f32, 0.5] {
+            let (w, h, inp, _r) = build(scale);
+            let mut out = vec![0.0f32; w * h * 4];
+            // gscale follows the roi scale, as the iop passes it
+            skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 0.0, 50.0, 0.0,
+                               0.0, 0.0, None, 0, 0, None, scale, 0.01, 0.0, 100.0);
+            let centre = (h / 2) * w + w / 2;
+            let v = out[4 * centre];
+            assert!(v > inp[4 * centre] * 1.05,
+                    "scale {}: blob not repaired ({} vs {})", scale, v, inp[4 * centre]);
+        }
+    }
+
+    #[test]
+    fn strength_actually_scales_the_effect() {
+        // textured skin patch; measure how much the output moves from the
+        // input at strength 0 / 30 / 100. monotone growth is the contract
+        // the user reports is broken ("strength barely does anything").
+        let (w, h) = (128usize, 128usize);
+        let mut inp = vec![0.0f32; w * h * 4];
+        let mut seed = 12345u32;
+        for k in 0..w * h {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = ((seed >> 16) & 0xff) as f32 / 255.0 - 0.5;
+            let base = 0.30f32 * (1.0 + 0.12 * n); // pore-scale texture
+            for c in 0..3 { inp[4 * k + c] = base; }
+            inp[4 * k + 3] = 1.0;
+        }
+        let mut prev = 0.0f64;
+        for st in [0.0f32, 30.0, 100.0] {
+            let mut out = vec![0.0f32; w * h * 4];
+            skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, st, 50.0, 0.0,
+                               0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
+            let mut acc = 0.0f64;
+            for k in 0..w * h { acc += (out[4 * k] - inp[4 * k]).abs() as f64; }
+            let mean = acc / (w * h) as f64;
+            eprintln!("strength {:5.1} -> mean |delta| {:.6}", st, mean);
+            assert!(mean >= prev - 1e-9, "strength {} weaker than the previous step", st);
+            if st > 0.0 { assert!(mean > 1e-5, "strength {} did nothing", st); }
+            prev = mean;
         }
     }
 

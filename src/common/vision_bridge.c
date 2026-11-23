@@ -46,6 +46,7 @@
 #include "common/darktable.h"
 #include "common/file_location.h"
 #include "common/image.h"
+#include "ai/skinmask.h"
 #include "common/image_cache.h"
 #include "control/conf.h"
 #include "imageio/imageio_common.h"
@@ -53,7 +54,7 @@
 // keep the whole vision cache dir under this many bytes
 #define DT_VISION_CACHE_QUOTA (128ull * 1024 * 1024)
 // bump when the json/mask schema or semantics change
-#define DT_VISION_SCHEMA_VERSION 6
+#define DT_VISION_SCHEMA_VERSION 7
 
 #ifdef __APPLE__
 int dt_vision_analyze_native(const uint8_t *rgb8, int width, int height, int rgb_stride,
@@ -84,12 +85,13 @@ static void _vision_cache_key(const char *path, char *key, const size_t size)
 }
 
 static void _vision_cache_paths(const char *key, char *json_path, char *mask_path,
-                                const size_t size)
+                                char *skin_path, const size_t size)
 {
   char dir[PATH_MAX];
   _vision_cache_dir(dir, sizeof(dir));
   snprintf(json_path, size, "%s/%s.json", dir, key);
   snprintf(mask_path, size, "%s/%s.mask", dir, key);
+  snprintf(skin_path, size, "%s/%s.skin", dir, key);
 }
 
 // delete oldest files until the dir is under quota
@@ -139,6 +141,80 @@ static void _vision_cache_prune(void)
   g_list_free_full(entries, g_free);
 }
 
+// rotated, long-edge-capped RGB thumbnail (3bpp): shared by the native
+// analyzer and the skin parser. caller frees with free().
+static uint8_t *_rotated_rgb_thumb(const char *path, const int32_t imgid,
+                                   int *out_w, int *out_h)
+{
+  uint8_t *thumb = NULL;
+  int32_t tw = 0, th = 0;
+  dt_colorspaces_color_profile_type_t cs = DT_COLORSPACE_SRGB;
+  if(dt_imageio_large_thumbnail(path, &thumb, &tw, &th, &cs)) return NULL;
+  if(!thumb || tw <= 0 || th <= 0)
+  {
+    dt_free_align(thumb);
+    return NULL;
+  }
+
+  // NOTE: the thumbnail buffer is RGBX, 4 bytes per pixel (imageio_jpeg
+  // decompresses to JCS_EXT_RGBX)
+
+  // the embedded thumbnail is unrotated; rotate to the displayed
+  // orientation (Vision wants upright faces) and cap the long edge --
+  // landmark geometry only needs the normalized coords, not 50MP
+  dt_image_t *imgc = dt_image_cache_get(imgid, 'r');
+  const dt_image_orientation_t ori = imgc->orientation;
+  dt_image_cache_read_release(imgc);
+
+  const int swap = ori & ORIENTATION_SWAP_XY;
+  const int fw = swap ? th : tw;
+  const int fh = swap ? tw : th;
+  uint8_t *rotated = (uint8_t *)malloc((size_t)fw * fh * 4);
+  if(!rotated)
+  {
+    dt_free_align(thumb);
+    return NULL;
+  }
+  // flip the 4-byte pixels; the rotation output is packed 4bpp
+  dt_imageio_flip_buffers((char *)rotated, (const char *)thumb, 4, tw, th, tw, th,
+                          (size_t)tw * 4, ori);
+  dt_free_align(thumb);
+
+  // downsample (nearest) to a 2000 long edge and repack to 3bpp RGB
+  int vw = fw, vh = fh;
+  const int long_edge = 2000;
+  if(MAX(fw, fh) > long_edge)
+  {
+    if(fw >= fh)
+    {
+      vw = long_edge;
+      vh = MAX(1, (int)((int64_t)fh * long_edge / fw));
+    }
+    else
+    {
+      vh = long_edge;
+      vw = MAX(1, (int)((int64_t)fw * long_edge / fh));
+    }
+  }
+  uint8_t *vin = (uint8_t *)malloc((size_t)vw * vh * 3);
+  if(!vin)
+  {
+    free(rotated);
+    return NULL;
+  }
+  for(int y = 0; y < vh; y++)
+    for(int x = 0; x < vw; x++)
+    {
+      const int sx = (int)((int64_t)x * fw / vw);
+      const int sy = (int)((int64_t)y * fh / vh);
+      memcpy(vin + ((size_t)y * vw + x) * 3, rotated + ((size_t)sy * fw + sx) * 4, 3);
+    }
+  free(rotated);
+  *out_w = vw;
+  *out_h = vh;
+  return vin;
+}
+
 // -- analyze ------------------------------------------------------------------
 
 int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
@@ -150,10 +226,12 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
 
   char key[64];
   _vision_cache_key(path, key, sizeof(key));
-  char json_path[PATH_MAX], mask_path[PATH_MAX];
-  _vision_cache_paths(key, json_path, mask_path, sizeof(json_path));
+  char json_path[PATH_MAX], mask_path[PATH_MAX], skin_path[PATH_MAX];
+  _vision_cache_paths(key, json_path, mask_path, skin_path, sizeof(json_path));
 
   dt_vision_result_t *r = g_new0(dt_vision_result_t, 1);
+  float *skinmask = NULL;
+  int32_t kmw = 0, kmh = 0;
 
   // cache hit?
   if(g_file_test(json_path, G_FILE_TEST_EXISTS))
@@ -188,6 +266,30 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
           fclose(f);
         }
       }
+      if(g_stat(skin_path, &st) == 0 && st.st_size > 8)
+      {
+        FILE *f = g_fopen(skin_path, "rb");
+        if(f)
+        {
+          int32_t dims[2] = { 0, 0 };
+          if(fread(dims, sizeof(int32_t), 2, f) == 2 && dims[0] > 0 && dims[1] > 0)
+          {
+            const size_t n = (size_t)dims[0] * dims[1];
+            r->skin_mask = (float *)malloc(n * sizeof(float));
+            if(r->skin_mask && fread(r->skin_mask, sizeof(float), n, f) == n)
+            {
+              r->skin_w = dims[0];
+              r->skin_h = dims[1];
+            }
+            else if(r->skin_mask)
+            {
+              free(r->skin_mask);
+              r->skin_mask = NULL;
+            }
+          }
+          fclose(f);
+        }
+      }
       *out = r;
       return DT_VISION_OK;
     }
@@ -197,75 +299,20 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
 
 // cache miss: run the native analyzer on the embedded thumbnail
 #ifdef __APPLE__
-  uint8_t *thumb = NULL;
-  int32_t tw = 0, th = 0;
-  dt_colorspaces_color_profile_type_t cs = DT_COLORSPACE_SRGB;
-  if(dt_imageio_large_thumbnail(path, &thumb, &tw, &th, &cs))
-    goto unsupported;
-  if(!thumb || tw <= 0 || th <= 0)
-    goto unsupported;
-
-  // NOTE: the thumbnail buffer is RGBX, 4 bytes per pixel (imageio_jpeg
-  // decompresses to JCS_EXT_RGBX)
-
-  // the embedded thumbnail is unrotated; rotate to the displayed
-  // orientation (Vision wants upright faces) and cap the long edge --
-  // landmark geometry only needs the normalized coords, not 50MP
-  dt_image_t *imgc = dt_image_cache_get(imgid, 'r');
-  const dt_image_orientation_t ori = imgc->orientation;
-  dt_image_cache_read_release(imgc);
-
-  const int swap = ori & ORIENTATION_SWAP_XY;
-  const int fw = swap ? th : tw;
-  const int fh = swap ? tw : th;
-  uint8_t *rotated = (uint8_t *)malloc((size_t)fw * fh * 4);
-  if(!rotated)
-  {
-    dt_free_align(thumb);
-    goto unsupported;
-  }
-  // flip the 4-byte pixels; the rotation output is packed 4bpp
-  dt_imageio_flip_buffers((char *)rotated, (const char *)thumb, 4, tw, th, tw, th,
-                          (size_t)tw * 4, ori);
-  dt_free_align(thumb);
-
-  // downsample (nearest) to a 2000 long edge and repack to 3bpp RGB
-  int vw = fw, vh = fh;
-  const int long_edge = 2000;
-  if(MAX(fw, fh) > long_edge)
-  {
-    if(fw >= fh)
-    {
-      vw = long_edge;
-      vh = MAX(1, (int)((int64_t)fh * long_edge / fw));
-    }
-    else
-    {
-      vh = long_edge;
-      vw = MAX(1, (int)((int64_t)fw * long_edge / fh));
-    }
-  }
-  uint8_t *vin = (uint8_t *)malloc((size_t)vw * vh * 3);
-  if(!vin)
-  {
-    free(rotated);
-    goto unsupported;
-  }
-  for(int y = 0; y < vh; y++)
-    for(int x = 0; x < vw; x++)
-    {
-      const int sx = (int)((int64_t)x * fw / vw);
-      const int sy = (int)((int64_t)y * fh / vh);
-      memcpy(vin + ((size_t)y * vw + x) * 3, rotated + ((size_t)sy * fw + sx) * 4, 3);
-    }
-  free(rotated);
+  int vw = 0, vh = 0;
+  uint8_t *vin = _rotated_rgb_thumb(path, imgid, &vw, &vh);
+  if(!vin) goto unsupported;
   const int in_stride = vw * 3;
+
+  // per-face BiSeNet class maps are computed lazily in
+  // dt_vision_get_exclusion_mask (the face rects live there)
 
   char *json = NULL;
   float *smask = NULL;
   int32_t smw = 0, smh = 0;
   if(dt_vision_analyze_native(vin, vw, vh, in_stride, &json, &smask, &smw, &smh))
   {
+    g_free(skinmask);
     free(vin);
     free(json);
     goto unsupported;
@@ -300,6 +347,20 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
       // leave r->subject_mask dangling and crash the first pipe run
       // that consumes the freshly analyzed image
     }
+    if(skinmask)
+    {
+      gchar *tmps = g_strdup_printf("%s.tmp.%d", skin_path, (int)getpid());
+      FILE *fs = g_fopen(tmps, "wb");
+      if(fs)
+      {
+        const int32_t dims[2] = { kmw, kmh };
+        fwrite(dims, sizeof(int32_t), 2, fs);
+        fwrite(skinmask, sizeof(float), (size_t)kmw * kmh, fs);
+        fclose(fs);
+        g_rename(tmps, skin_path);
+      }
+      g_free(tmps);
+    }
     _vision_cache_prune();
   }
 
@@ -307,11 +368,15 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
   r->subject_mask = smask;
   r->subject_w = smw;
   r->subject_h = smh;
+  r->skin_mask = skinmask;
+  r->skin_w = kmw;
+  r->skin_h = kmh;
   *out = r;
   return DT_VISION_OK;
 
 unsupported:
-  if(thumb) dt_free_align(thumb);
+  g_free(skinmask);
+  free(vin);
   g_free(r);
   return DT_VISION_UNSUPPORTED;
 #else
@@ -325,6 +390,7 @@ void dt_vision_result_free(dt_vision_result_t *r)
   if(!r) return;
   g_free(r->json);
   free(r->subject_mask);
+  g_free(r->skin_mask);
   g_free(r);
 }
 
@@ -495,6 +561,8 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   if(boost) *boost = NULL;
   if(bw) *bw = 0;
   if(bh) *bh = 0;
+  char path[PATH_MAX] = { 0 };
+  dt_image_full_path(imgid, path, sizeof(path), NULL);
   dt_vision_result_t *r = NULL;
   if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json) 
   {
@@ -731,6 +799,107 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
         if(p > m[(size_t)y * emw + x]) m[(size_t)y * emw + x] = p;
       }
   }
+  if(!r->skin_mask && dt_skinmask_available())
+  {
+    // per-face ROI class maps (BiSeNet is a CelebAMask-HQ close-up
+    // model; full frames are out of distribution): crop each face rect
+    // with a margin, parse at 512x512, and write the class ids into one
+    // full-frame map. classes >= 3 that are not skin (eyes, brows,
+    // lips, hair, glasses, cloth) become protection; skin/nose stay
+    // open and the map only RAISES protection, never opens it
+    int tw = 0, th = 0;
+    uint8_t *vin = _rotated_rgb_thumb(path, imgid, &tw, &th);
+    if(vin)
+    {
+      dt_skinmask_context_t *sctx = dt_skinmask_load_once();
+      JsonArray *faces_arr = json_object_get_array_member(
+          json_node_get_object(json_parser_get_root(parser)), "faces");
+      const guint nfaces = faces_arr ? json_array_get_length(faces_arr) : 0;
+      for(guint f = 0; sctx && f < nfaces; f++)
+      {
+        JsonObject *faceo = json_array_get_object_element(faces_arr, f);
+        JsonArray *rect = json_object_get_array_member(faceo, "rect");
+        if(!rect || json_array_get_length(rect) < 4) continue;
+        // rect is bottom-left normalized [x, y, w, h] -- convert to
+        // top-left pixel bounds with a 25% margin (hairline/jaw context)
+        const float rx = json_array_get_double_element(rect, 0) * tw;
+        const float ry_bl = json_array_get_double_element(rect, 1) * th;
+        const float rw = json_array_get_double_element(rect, 2) * tw;
+        const float rh = json_array_get_double_element(rect, 3) * th;
+        const float mrg = 0.25f * rw;
+        int cx0 = MAX(0, (int)(rx - mrg));
+        int cy1 = MIN(th - 1, (int)(th - ry_bl + mrg));
+        int cx1 = MIN(tw - 1, (int)(rx + rw + mrg));
+        int cy0 = MAX(0, (int)(th - ry_bl - rh - mrg));
+        const int cw = cx1 - cx0 + 1, ch = cy1 - cy0 + 1;
+        if(cw < 32 || ch < 32) continue;
+
+        uint8_t *crop = g_try_malloc((size_t)cw * ch * 3);
+        if(!crop) continue;
+        for(int y = 0; y < ch; y++)
+          for(int x = 0; x < cw; x++)
+            for(int c = 0; c < 3; c++)
+              crop[(y * cw + x) * 3 + c]
+                = vin[((size_t)(cy0 + y) * tw + (cx0 + x)) * 3 + c];
+
+        int32_t cmw = 0, cmh = 0;
+        float *cmap = dt_skinmask_compute(sctx, crop, cw, ch, &cmw, &cmh);
+        g_free(crop);
+        if(!cmap) continue;
+
+        if(!r->skin_mask)
+        {
+          r->skin_mask = g_try_malloc0((size_t)tw * th * sizeof(float));
+          r->skin_w = tw;
+          r->skin_h = th;
+        }
+        if(r->skin_mask)
+        {
+          const float scale_x = (float)cmw / cw;
+          const float scale_y = (float)cmh / ch;
+          for(int y = 0; y < ch; y++)
+            for(int x = 0; x < cw; x++)
+            {
+              const int gx = cx0 + x, gy = cy0 + y;
+              if(gx < 0 || gx >= tw || gy < 0 || gy >= th) continue;
+              const int px = MIN(cmw - 1, (int)(x * scale_x));
+              const int py = MIN(cmh - 1, (int)(y * scale_y));
+              const float cls = cmap[py * cmw + px];
+              // class 1 skin, 2 nose, 16 neck: legal domain (leave 0)
+              if(cls == 1.0f || cls == 2.0f || cls == 16.0f) continue;
+              r->skin_mask[(size_t)gy * tw + gx] = 1.0f;
+            }
+        }
+        g_free(cmap);
+      }
+      free(vin);
+    }
+  }
+  if(r->skin_mask && r->skin_w > 1 && r->skin_h > 1)
+  {
+    // skin domain (BiSeNet class 1, semantic): everything outside the
+    // skin class -- hair, cloth, fur, background -- is protected
+    // outright. this is the answer the chroma gates measurably cannot
+    // give (skin and velvet saturation overlap on real photos) and it
+    // retires most of the geometric approximations above to a safety
+    // net for images the parser fails on
+    const int sw = r->skin_w, sh = r->skin_h;
+    for(int y = 0; y < emh; y++)
+      for(int x = 0; x < emw; x++)
+      {
+        const float fx = ((x + 0.5f) / emw) * (sw - 1);
+        const float fy = ((y + 0.5f) / emh) * (sh - 1);
+        const int x0 = (int)fx, y0 = (int)fy;
+        const int x1 = MIN(sw - 1, x0 + 1), y1 = MIN(sh - 1, y0 + 1);
+        const float tx = fx - x0, ty = fy - y0;
+        const float a = r->skin_mask[(size_t)y0 * sw + x0];
+        const float b = r->skin_mask[(size_t)y0 * sw + x1];
+        const float c = r->skin_mask[(size_t)y1 * sw + x0];
+        const float d = r->skin_mask[(size_t)y1 * sw + x1];
+        const float s = a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
+        if(s > m[(size_t)y * emw + x]) m[(size_t)y * emw + x] = s;
+      }
+  }
   free(face);
   free(face_core);
   if(boost) *boost = boostm;
@@ -739,6 +908,25 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   if(bh) *bh = emh;
   g_object_unref(parser);
   dt_vision_result_free(r);
+
+  {
+    const int vx = (int)(0.60f * emw), vy = (int)(0.67f * emh);
+    const int fx = (int)(0.28f * emw), fy = (int)(0.33f * emh);
+    dt_print(DT_DEBUG_ALWAYS,
+             "[mdump] velvet m=%.3f face m=%.3f | skinmask=%p\n",
+             m[(size_t)vy * emw + vx], m[(size_t)fy * emw + fx],
+             (void *)(r->skin_mask ? (void *)r->skin_mask : NULL));
+    if(r->skin_mask)
+    {
+      const int sx = (int)(0.60f * (r->skin_w - 1));
+      const int sy = (int)(0.67f * (r->skin_h - 1));
+      dt_print(DT_DEBUG_ALWAYS,
+               "[mdump] skin(velvet)=%.3f skin(face)=%.3f\n",
+               r->skin_mask[(size_t)sy * r->skin_w + sx],
+               r->skin_mask[(int)(0.33f * (r->skin_h - 1)) * r->skin_w
+                            + (int)(0.28f * (r->skin_w - 1))]);
+    }
+  }
 
   *mask = m;
   *mw = emw;

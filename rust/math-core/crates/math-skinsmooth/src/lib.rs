@@ -405,11 +405,18 @@ pub fn skinsmooth_process(
             // attenuation, so strongly smoothed skin keeps its pore
             // grain. beta=0 is the plain separation mix
             let att = (1.0 - keep) + beta * keep * allow;
+            // protected pixels write the INPUT back verbatim: the
+            // low-band chroma replacement is a global transform and
+            // would otherwise bleed face chroma into protected fabric
+            // across the border (the tulle residue measured right after
+            // the chroma split landed)
+            let prot = (pr * exclv).clamp(0.0, 1.0);
             let o = &mut out[4 * (y * width + x)..4 * (y * width + x) + 4];
             let lo = &low[4 * k..4 * k + 3];
             let hi = &high[4 * k..4 * k + 3];
             for c in 0..3 {
-                o[c] = (lo[c] + hi[c] * att).exp2();
+                let smoothed = (lo[c] + hi[c] * att).exp2();
+                o[c] = prot * inp[4 * k + c] + (1.0 - prot) * smoothed;
             }
             o[3] = inp[4 * k + 3];
         }

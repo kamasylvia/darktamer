@@ -317,10 +317,15 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
                      * (1.0f - 0.6f * boostv);
   // texture restore: skin-gated fraction of the attenuated band back
   const float att = (1.0f - keep) + texture * 0.01f * keep * allow;
-  // the mix ran in log2 space: back to linear before writing
-  float4 o = (float4)(exp2(lo.x + hi.x * att),
-                      exp2(lo.y + hi.y * att),
-                      exp2(lo.z + hi.z * att), i.w);
+  // the mix ran in log2 space: back to linear before writing.
+  // protected pixels write the INPUT back verbatim: the low-band
+  // chroma replacement is a global transform and would otherwise bleed
+  // face chroma into protected fabric across the border
+  float4 sm = (float4)(exp2(lo.x + hi.x * att),
+                       exp2(lo.y + hi.y * att),
+                       exp2(lo.z + hi.z * att), i.w);
+  const float pv = protect * exclv;
+  float4 o = pv * i + (1.0f - pv) * sm;
   o.w = i.w;
   write_imagef(out, (int2)(x, y), o);
 }

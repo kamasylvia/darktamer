@@ -44,6 +44,8 @@ typedef struct dt_vision_result_t
   char *json;              // semantic dump, versioned schema (see vision_bridge.c)
   float *subject_mask;     // foreground instance mask, 0..1, row-major, or NULL
   int32_t subject_w, subject_h;
+  float *skin_mask;        // BiSeNet skin-domain mask, 0/1, row-major, or NULL
+  int32_t skin_w, skin_h;
 } dt_vision_result_t;
 
 // analyze one image (cache-first). Returns DT_VISION_OK and fills *out

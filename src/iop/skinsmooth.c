@@ -360,10 +360,17 @@ static void _skin_mix(const float *const restrict in,
                        * (1.0f - protect * exclv) * (1.0f - 0.6f * boostv);
     // texture restore: skin-gated fraction of the attenuated band back
     const float att = (1.0f - keep) + beta * keep * allow;
+    // protected pixels write the INPUT back verbatim: the low-band
+    // chroma replacement is a global transform and would otherwise
+    // bleed face chroma into protected fabric across the border
+    const float pv = protect * exclv;
     float *o = out + 4 * ko;
     for(int c = 0; c < 3; c++)
+    {
       // low/high are log2: the mix runs there, convert back to linear
-      o[c] = exp2f(lo[c] + hi[c] * att);
+      const float smoothed = exp2f(lo[c] + hi[c] * att);
+      o[c] = pv * i[c] + (1.0f - pv) * smoothed;
+    }
     o[3] = i[3];
     }
   }

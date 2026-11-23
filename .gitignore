@@ -39,3 +39,6 @@ __pycache__/
 # development ledger lives in the fork's GitHub issues
 .work/
 .zcode/
+
+# rust build output (local)
+rust/math-core/target/

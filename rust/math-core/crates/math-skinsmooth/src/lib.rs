@@ -401,7 +401,15 @@ pub fn skinsmooth_process(
             } else {
                 0.0
             };
-            let keep = str * g * hmask[k] * allow * struct_allow * (1.0 - pr * exclv);
+            // boost bands (under-eye / nasolabial): attenuation budget
+            // multiplied UP there -- shares the exclusion-mask dims
+            let boostv = if boost.is_some() && excl_w > 1 && excl_h > 1 {
+                sample_excl(boost.unwrap(), excl_w, excl_h, sx, sy, iw, ih)
+            } else {
+                0.0
+            };
+            let keep = str * g * hmask[k] * allow * struct_allow * (1.0 - pr * exclv)
+                * (1.0 - 0.6 * boostv);
             // texture restore (the USM insight in bounded form): add a
             // fraction of the skin-gated high band back on top of the
             // attenuation, so strongly smoothed skin keeps its pore

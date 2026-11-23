@@ -184,7 +184,14 @@ static inline float4 guided_low(read_only image2d_t in, read_only image2d_t mean
   float4 myy = read_imagef(meanyy, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(px, py));
   const float mean_y = mi.w;
   const float cov = fmax(myy.x - mean_y * mean_y, 0.0f);
-  const float ga = cov / (cov + edge_eps);
+  // shadow noise floor: ISO/read noise inflates the log-domain
+  // covariance in dark skin and the guided filter then keeps the noise
+  // as if it were an edge (the "only lit skin smooths" report) --
+  // subtract the same coarse shot/read prior as the rust core
+  const float y_lin = clamp(exp2(mean_y), 0.0f, 1.0f);
+  const float noise_floor = 0.004f + 0.03f * (1.0f - y_lin) * (1.0f - y_lin);
+  const float cov_sig = fmax(cov - noise_floor, 0.0f);
+  const float ga = cov_sig / (cov_sig + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
   lo.w = v.w;
   return lo;
@@ -222,7 +229,11 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   float4 myy = read_imagef(meanyy, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(sx, sy));
   const float mean_y = mi.w;
   const float cov = fmax(myy.x - mean_y * mean_y, 0.0f);
-  const float ga = cov / (cov + edge_eps);
+  // shadow noise floor, same as the rust core / guided_low helper
+  const float y_lin = clamp(exp2(mean_y), 0.0f, 1.0f);
+  const float noise_floor = 0.004f + 0.03f * (1.0f - y_lin) * (1.0f - y_lin);
+  const float cov_sig = fmax(cov - noise_floor, 0.0f);
+  const float ga = cov_sig / (cov_sig + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
   // low-band chroma replacement: blend the wide-radius chroma mean
   // (evens out redness/uneven tone) with the guided small-radius one
@@ -267,7 +278,10 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
                               log2(max(ni.z, 1e-6f)), ni.w);
         const float nmy = nmi.w;
         const float ncov = fmax(nmyy.x - nmy * nmy, 0.0f);
-        const float na = ncov / (ncov + edge_eps);
+        const float ny_lin = clamp(exp2(nmy), 0.0f, 1.0f);
+        const float nfloor = 0.004f + 0.03f * (1.0f - ny_lin) * (1.0f - ny_lin);
+        const float ncov_sig = fmax(ncov - nfloor, 0.0f);
+        const float na = ncov_sig / (ncov_sig + edge_eps);
         float4 nlo = na * nli + (nmi - na * (float4)(nmy));
         float4 nh = nli - nlo;
         const float m2 = fmax(fabs(nh.x), fmax(fabs(nh.y), fabs(nh.z)));
@@ -296,7 +310,9 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
     }
   }
 
-  const float allow = 1.0f - skingate * (1.0f - skin_factor(i.x, i.y, i.z));
+  // chroma ratios are linear-space quantities: undo the log before the
+  // gate (same as the rust core / the blemish gate above)
+  const float allow = 1.0f - skingate * (1.0f - skin_factor(exp2(i.x), exp2(i.y), exp2(i.z)));
   // structure gate (same constants as the Rust core / C fallback):
   // coherent structures -- hair, fabric weave, fur, object edges -- keep
   // their high band; only low-gradient skin texture smooths
@@ -311,7 +327,8 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float gyr = 0.22f * ln3.x + 0.61f * ln3.y + 0.17f * ln3.z;
   const float gyl = 0.22f * ln4.x + 0.61f * ln4.y + 0.17f * ln4.z;
   const float gmag = sqrt((gxr - gxl) * (gxr - gxl) + (gyr - gyl) * (gyr - gyl));
-  const float struct_allow = soft_band(gmag, 0.3f * gscale, 1.0f * gscale);
+  const float gsc = clamp(gscale, 0.02f, 1.5f);
+  const float struct_allow = soft_band(gmag, 0.3f * gsc, 1.0f * gsc);
   const float keep = strength * atten_window(mag, t, w) * hmask * allow
                      * struct_allow * (1.0f - protect * exclv)
                      * (1.0f - 0.6f * boostv);

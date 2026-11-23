@@ -93,6 +93,7 @@ typedef struct dt_iop_skinsmooth_gui_data_t
 {
   GtkWidget *radius, *strength, *detail, *blemish, *skingate, *protect, *edge, *texture;
   GtkWidget *extra_expander;
+  GtkWidget *extra_toggle;
 } dt_iop_skinsmooth_gui_data_t;
 
 typedef struct dt_iop_skinsmooth_data_t
@@ -951,6 +952,17 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
+// the advanced-section arrow toggle drives the dtgtk expander (same
+// wiring as filmic's destination/display section)
+static void _advanced_toggle_changed(GtkDarktableToggleButton *widget, dt_iop_module_t *self)
+{
+  dt_iop_skinsmooth_gui_data_t *g = self->gui_data;
+  const gboolean active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->extra_toggle));
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(g->extra_expander), active);
+  dtgtk_togglebutton_set_paint(DTGTK_TOGGLEBUTTON(g->extra_toggle), dtgtk_cairo_paint_solid_arrow,
+                               (active ? CPF_DIRECTION_DOWN : CPF_DIRECTION_LEFT), NULL);
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_skinsmooth_gui_data_t *g = IOP_GUI_ALLOC(skinsmooth);
@@ -998,7 +1010,9 @@ void gui_init(dt_iop_module_t *self)
                                             "pore grain; 0 keeps the plain separation mix"));
 
   // the pixel-cake philosophy: three sliders up front, the calibration
-  // knobs collapsed into a folded advanced section
+  // knobs collapsed into a folded advanced section. the dtgtk expander
+  // has no built-in click handling -- the arrow toggle in the header
+  // drives it (same wiring as filmic's destination/display section)
   GtkWidget *advanced = dt_gui_vbox(NULL);
   const GtkWidget *advanced_widgets[] = { g->radius,     g->detail, g->skingate,
                                           g->protect,    g->edge };
@@ -1011,8 +1025,10 @@ void gui_init(dt_iop_module_t *self)
     gtk_container_add(GTK_CONTAINER(advanced), w);
     g_object_unref(w);
   }
+  g->extra_toggle = dtgtk_togglebutton_new(dtgtk_cairo_paint_solid_arrow, CPF_DIRECTION_LEFT, NULL);
+  g_signal_connect(G_OBJECT(g->extra_toggle), "toggled", G_CALLBACK(_advanced_toggle_changed), self);
   g->extra_expander = dtgtk_expander_new(
-      dt_gui_hbox(dt_ui_section_label_new(C_("section", "advanced"))), advanced);
+      dt_gui_hbox(dt_ui_section_label_new(C_("section", "advanced")), g->extra_toggle), advanced);
   dtgtk_expander_set_expanded(DTGTK_EXPANDER(g->extra_expander), FALSE);
   dt_gui_box_add(self->widget, g->extra_expander);
 }

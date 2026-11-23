@@ -218,6 +218,9 @@ list(APPEND HEADER_FILES "gui/preferences_mcp.h")
 if(APPLE)
   list(APPEND SOURCE_FILES "osx/osx.mm")
   list(APPEND HEADER_FILES "osx/osx.h")
+  list(APPEND SOURCE_FILES "common/vision_bridge.c")
+  list(APPEND HEADER_FILES "common/vision_bridge.h")
+  list(APPEND SOURCE_FILES "common/vision_osx.mm")
   list(APPEND SOURCE_FILES "common/pwstorage/backend_apple_keychain.c")
   list(APPEND HEADER_FILES "common/pwstorage/backend_apple_keychain.h")
   list(APPEND SOURCE_FILES "main.c")
@@ -227,6 +230,7 @@ if(APPLE)
     enable_language(OBJCXX)
   else()
     set_source_files_properties(osx/osx.mm PROPERTIES LANGUAGE CXX)
+    set_source_files_properties(common/vision_osx.mm PROPERTIES LANGUAGE CXX)
   endif()
 endif(APPLE)
 
@@ -275,6 +279,45 @@ if(WIN32)
   set_property(SOURCE "${RESOURCE_OBJECT}" APPEND PROPERTY OBJECT_DEPENDS
                "${CMAKE_CURRENT_BINARY_DIR}/win/darktable.exe.manifest")
 endif(WIN32)
+
+# fork: Rust math-core workspace (staticlib linked into lib_darktable).
+# The iop stubs call its C ABI functions for the CPU pixel math; the
+# OpenCL legs stay in C. Only built when Rust is available; otherwise
+# the C fallback in each iop is used (dt_math_*_process may be declared
+# weak so the C path keeps working without the lib).
+find_program(CARGO_EXE cargo)
+if(CARGO_EXE)
+  set(MATHCORE_DIR ${CMAKE_SOURCE_DIR}/rust/math-core)
+  set(MATHCORE_LIB ${CMAKE_BINARY_DIR}/rust-math/release/libmath_skinsmooth.a)
+  set(MATHCORE_FRAMING_LIB ${CMAKE_BINARY_DIR}/rust-math/release/libmath_framing.a)
+  add_custom_command(
+    OUTPUT ${MATHCORE_LIB} ${MATHCORE_FRAMING_LIB}
+    COMMAND ${CMAKE_COMMAND} -E env CARGO_HOME=$ENV{CARGO_HOME} RUSTUP_HOME=$ENV{RUSTUP_HOME}
+            ${CARGO_EXE} build --release --manifest-path ${MATHCORE_DIR}/Cargo.toml
+            --target-dir ${CMAKE_BINARY_DIR}/rust-math
+    DEPENDS ${MATHCORE_DIR}/crates/math-skinsmooth/src/lib.rs
+            ${MATHCORE_DIR}/crates/math-skinsmooth/Cargo.toml
+            ${MATHCORE_DIR}/crates/math-framing/src/lib.rs
+            ${MATHCORE_DIR}/crates/math-framing/Cargo.toml
+            ${MATHCORE_DIR}/Cargo.toml
+    COMMENT "Building Rust math-core (skinsmooth, framing)")
+  add_custom_target(math_core ALL DEPENDS ${MATHCORE_LIB} ${MATHCORE_FRAMING_LIB})
+  add_definitions("-DHAVE_MATH_CORE")
+  # force-load: nothing inside lib_darktable references the Rust symbols
+  # (the callers are separate iop plugins), so a plain archive link would
+  # skip the member entirely and the plugins would fail to bind at load.
+  # Only skinsmooth is force-loaded though: every Rust staticlib bundles
+  # the whole std, so force-loading two of them duplicates every std
+  # symbol (ld reports thousands of duplicates). The framing archive is
+  # linked plain -- its members are pulled by the borders plugin's
+  # references, with std satisfied by the force-loaded skinsmooth lib.
+  if(APPLE)
+    list(APPEND LIBS -Wl,-force_load,${MATHCORE_LIB} ${MATHCORE_FRAMING_LIB})
+  else()
+    list(APPEND LIBS -Wl,--whole-archive ${MATHCORE_LIB} -Wl,--no-whole-archive
+      ${MATHCORE_FRAMING_LIB})
+  endif()
+endif()
 
 if(USE_MCP)
   # the MCP transport and tool layers, shared by the darktable-mcp binary and
@@ -1255,6 +1298,12 @@ endif(USE_XMLLINT)
 include_directories("${CMAKE_SOURCE_DIR}/data/kernels")
 
 add_library(lib_darktable SHARED ${DARKTABLE_BINDIR}/preferences_gen.h ${DARKTABLE_BINDIR}/version_gen.c ${SOURCES})
+if(TARGET math_core)
+  # the math-core archives are force_load'd from the common LIBS; the link
+  # needs the cargo build to have finished first (plugins chain after
+  # lib_darktable, so this one edge covers every consumer)
+  add_dependencies(lib_darktable math_core)
+endif()
 set_property(SOURCE "common/interpolation.c" APPEND PROPERTY
   COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
 
@@ -1388,7 +1437,7 @@ endif(BUILD_TESTING)
 add_executable(darktable ${SUBSYSTEM_MACOSX} ${SUBSYSTEM_WIN32} main.c ${RESOURCE_OBJECT})
 set_target_properties(darktable PROPERTIES LINKER_LANGUAGE C)
 if(APPLE)
-  set_target_properties(lib_darktable PROPERTIES LINK_FLAGS "-framework Carbon -framework AppKit -framework Security -framework CoreText")
+  set_target_properties(lib_darktable PROPERTIES LINK_FLAGS "-framework Carbon -framework AppKit -framework Security -framework CoreText -framework Vision -framework CoreGraphics -framework CoreVideo")
 endif(APPLE)
 target_link_libraries(darktable lib_darktable)
 

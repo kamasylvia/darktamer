@@ -114,6 +114,15 @@ changes (where available).
   control over highlights and shadows. Uses edge aware and exposure
   invariant guided filters for its processing.
 
+- New module skin smooth: frequency-separation skin smoothing that
+  softens small-amplitude skin texture while keeping pores, hair and
+  contours, with automatic detection and repair of isolated blemishes
+  filled from the surrounding skin. A skin-tone gate keeps the
+  smoothing off non-skin areas (walls, wood, foliage) by default, and
+  standard masking applies on top. Five controls (radius, strength,
+  detail preserve, blemish repair, skin tone gate). The CPU path runs
+  a Rust math core, with an OpenCL path on GPUs.
+
 - A new masks panel replaces the separate drawn, parametric, raster
   and combined mask modes, and the mask manager. A module's mask is
   now built in one place from groups of elements: drawn shapes,

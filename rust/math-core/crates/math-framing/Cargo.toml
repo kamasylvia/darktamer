@@ -1,0 +1,10 @@
+[package]
+name = "math-framing"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "math_framing"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]

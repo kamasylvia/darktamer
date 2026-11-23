@@ -1,0 +1,660 @@
+/*
+    This file is part of darktable,
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// the Vision bridge: cache-first per-image analysis. See
+// vision_bridge.h for the public surface and vision_osx.mm for the
+// native analyzer. Cache layout under cachedir/vision/:
+//   <sha1(path|mtime|schema)>.json   semantic dump (versioned schema)
+//   <sha1>.mask                      int32 w,h + w*h float subject mask
+//
+// json schema v1 (all coords normalized, origin bottom-left):
+//   {"version":1,"width":W,"height":H,
+//    "faces":[{"rect":[x,y,w,h],
+//      "regions":{"faceContour":[[x,y]..],"leftEye":..,"rightEye":..,
+//                 "leftEyebrow":..,"rightEyebrow":..,"nose":..,
+//                 "outerLips":..,"innerLips":..,"leftPupil":..,"rightPupil":..}}],
+//    "joints":{"leftShoulder":[x,y,confidence]..},
+//    "subject_mask":{"w":W,"h":H}}
+//
+// coordinate convention: all normalized coords in the json are TOP-left
+// origin (raster rows run down), matching the subject mask buffer
+
+#include "common/vision_bridge.h"
+
+#include <errno.h>
+#include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "common/darktable.h"
+#include "common/file_location.h"
+#include "common/image.h"
+#include "common/image_cache.h"
+#include "control/conf.h"
+#include "imageio/imageio_common.h"
+
+// keep the whole vision cache dir under this many bytes
+#define DT_VISION_CACHE_QUOTA (128ull * 1024 * 1024)
+// bump when the json/mask schema or semantics change
+#define DT_VISION_SCHEMA_VERSION 6
+
+#ifdef __APPLE__
+int dt_vision_analyze_native(const uint8_t *rgb8, int width, int height, int rgb_stride,
+                             char **json_out, float **subject_mask, int32_t *smw, int32_t *smh);
+#endif
+
+// -- cache path helpers -----------------------------------------------------
+
+static gboolean _vision_cache_dir(char *dir, const size_t size)
+{
+  char cachedir[PATH_MAX] = { 0 };
+  dt_loc_get_user_cache_dir(cachedir, sizeof(cachedir));
+  snprintf(dir, size, "%s/vision", cachedir);
+  return g_mkdir_with_parents(dir, 0700) == 0 || errno == EEXIST;
+}
+
+static void _vision_cache_key(const char *path, char *key, const size_t size)
+{
+  GStatBuf st;
+  guint64 mtime = 0;
+  if(g_stat(path, &st) == 0) mtime = (guint64)st.st_mtime;
+  gchar *uniq = g_strdup_printf("%s|%" G_GUINT64_FORMAT "|%d", path, mtime,
+                                DT_VISION_SCHEMA_VERSION);
+  gchar *sha = g_compute_checksum_for_string(G_CHECKSUM_SHA1, uniq, -1);
+  snprintf(key, size, "%s", sha);
+  g_free(uniq);
+  g_free(sha);
+}
+
+static void _vision_cache_paths(const char *key, char *json_path, char *mask_path,
+                                const size_t size)
+{
+  char dir[PATH_MAX];
+  _vision_cache_dir(dir, sizeof(dir));
+  snprintf(json_path, size, "%s/%s.json", dir, key);
+  snprintf(mask_path, size, "%s/%s.mask", dir, key);
+}
+
+// delete oldest files until the dir is under quota
+static int _fentry_cmp(const void *a, const void *b)
+{
+  const struct { gchar *path; guint64 mtime; } *ea = a, *eb = b;
+  return ea->mtime < eb->mtime ? -1 : ea->mtime > eb->mtime ? 1 : 0;
+}
+
+static void _vision_cache_prune(void)
+{
+  char dir[PATH_MAX];
+  if(!_vision_cache_dir(dir, sizeof(dir))) return;
+  GDir *gdir = g_dir_open(dir, 0, NULL);
+  if(!gdir) return;
+  typedef struct { gchar *path; guint64 mtime; guint64 size; } fentry_t;
+  GList *entries = NULL;
+  guint64 total = 0;
+  const gchar *name;
+  while((name = g_dir_read_name(gdir)))
+  {
+    gchar *full = g_build_filename(dir, name, NULL);
+    GStatBuf st;
+    if(g_stat(full, &st) == 0)
+    {
+      fentry_t *e = g_new(fentry_t, 1);
+      e->path = full;
+      e->mtime = (guint64)st.st_mtime;
+      e->size = (guint64)st.st_size;
+      total += e->size;
+      entries = g_list_prepend(entries, e);
+    }
+    else
+      g_free(full);
+  }
+  g_dir_close(gdir);
+  if(total > DT_VISION_CACHE_QUOTA)
+  {
+    entries = g_list_sort(entries, _fentry_cmp);
+    for(GList *l = entries; l && total > DT_VISION_CACHE_QUOTA; l = g_list_next(l))
+    {
+      fentry_t *e = l->data;
+      g_unlink(e->path);
+      total -= e->size;
+    }
+  }
+  g_list_free_full(entries, g_free);
+}
+
+// -- analyze ------------------------------------------------------------------
+
+int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
+{
+  *out = NULL;
+  char path[PATH_MAX] = { 0 };
+  dt_image_full_path(imgid, path, sizeof(path), NULL);
+  if(!path[0]) return DT_VISION_UNSUPPORTED;
+
+  char key[64];
+  _vision_cache_key(path, key, sizeof(key));
+  char json_path[PATH_MAX], mask_path[PATH_MAX];
+  _vision_cache_paths(key, json_path, mask_path, sizeof(json_path));
+
+  dt_vision_result_t *r = g_new0(dt_vision_result_t, 1);
+
+  // cache hit?
+  if(g_file_test(json_path, G_FILE_TEST_EXISTS))
+  {
+    gchar *json = NULL;
+    if(g_file_get_contents(json_path, &json, NULL, NULL))
+    {
+      r->json = g_steal_pointer(&json);
+      GStatBuf st;
+      if(g_stat(mask_path, &st) == 0 && st.st_size > 8)
+      {
+        FILE *f = g_fopen(mask_path, "rb");
+        if(f)
+        {
+          int32_t dims[2] = { 0, 0 };
+          if(fread(dims, sizeof(int32_t), 2, f) == 2 && dims[0] > 0 && dims[1] > 0)
+          {
+            const size_t n = (size_t)dims[0] * dims[1];
+            r->subject_mask = (float *)malloc(n * sizeof(float));
+            if(r->subject_mask
+               && fread(r->subject_mask, sizeof(float), n, f) == n)
+            {
+              r->subject_w = dims[0];
+              r->subject_h = dims[1];
+            }
+            else if(r->subject_mask)
+            {
+              free(r->subject_mask);
+              r->subject_mask = NULL;
+            }
+          }
+          fclose(f);
+        }
+      }
+      *out = r;
+      return DT_VISION_OK;
+    }
+    g_free(r->json);
+    memset(r, 0, sizeof(*r));
+  }
+
+// cache miss: run the native analyzer on the embedded thumbnail
+#ifdef __APPLE__
+  uint8_t *thumb = NULL;
+  int32_t tw = 0, th = 0;
+  dt_colorspaces_color_profile_type_t cs = DT_COLORSPACE_SRGB;
+  if(dt_imageio_large_thumbnail(path, &thumb, &tw, &th, &cs))
+    goto unsupported;
+  if(!thumb || tw <= 0 || th <= 0)
+    goto unsupported;
+
+  // NOTE: the thumbnail buffer is RGBX, 4 bytes per pixel (imageio_jpeg
+  // decompresses to JCS_EXT_RGBX)
+
+  // the embedded thumbnail is unrotated; rotate to the displayed
+  // orientation (Vision wants upright faces) and cap the long edge --
+  // landmark geometry only needs the normalized coords, not 50MP
+  dt_image_t *imgc = dt_image_cache_get(imgid, 'r');
+  const dt_image_orientation_t ori = imgc->orientation;
+  dt_image_cache_read_release(imgc);
+
+  const int swap = ori & ORIENTATION_SWAP_XY;
+  const int fw = swap ? th : tw;
+  const int fh = swap ? tw : th;
+  uint8_t *rotated = (uint8_t *)malloc((size_t)fw * fh * 4);
+  if(!rotated)
+  {
+    dt_free_align(thumb);
+    goto unsupported;
+  }
+  // flip the 4-byte pixels; the rotation output is packed 4bpp
+  dt_imageio_flip_buffers((char *)rotated, (const char *)thumb, 4, tw, th, tw, th,
+                          (size_t)tw * 4, ori);
+  dt_free_align(thumb);
+
+  // downsample (nearest) to a 2000 long edge and repack to 3bpp RGB
+  int vw = fw, vh = fh;
+  const int long_edge = 2000;
+  if(MAX(fw, fh) > long_edge)
+  {
+    if(fw >= fh)
+    {
+      vw = long_edge;
+      vh = MAX(1, (int)((int64_t)fh * long_edge / fw));
+    }
+    else
+    {
+      vh = long_edge;
+      vw = MAX(1, (int)((int64_t)fw * long_edge / fh));
+    }
+  }
+  uint8_t *vin = (uint8_t *)malloc((size_t)vw * vh * 3);
+  if(!vin)
+  {
+    free(rotated);
+    goto unsupported;
+  }
+  for(int y = 0; y < vh; y++)
+    for(int x = 0; x < vw; x++)
+    {
+      const int sx = (int)((int64_t)x * fw / vw);
+      const int sy = (int)((int64_t)y * fh / vh);
+      memcpy(vin + ((size_t)y * vw + x) * 3, rotated + ((size_t)sy * fw + sx) * 4, 3);
+    }
+  free(rotated);
+  const int in_stride = vw * 3;
+
+  char *json = NULL;
+  float *smask = NULL;
+  int32_t smw = 0, smh = 0;
+  if(dt_vision_analyze_native(vin, vw, vh, in_stride, &json, &smask, &smw, &smh))
+  {
+    free(vin);
+    free(json);
+    goto unsupported;
+  }
+  free(vin);
+
+  // persist (the dir already exists: _vision_cache_paths created it)
+  {
+    gchar *tmpj = g_strdup_printf("%s.tmp.%d", json_path, (int)getpid());
+    FILE *f = g_fopen(tmpj, "wb");
+    if(f)
+    {
+      fwrite(json, 1, strlen(json), f);
+      fclose(f);
+      g_rename(tmpj, json_path);
+    }
+    g_free(tmpj);
+    if(smask && smw > 0 && smh > 0)
+    {
+      gchar *tmpm = g_strdup_printf("%s.tmp.%d", mask_path, (int)getpid());
+      FILE *fm = g_fopen(tmpm, "wb");
+      if(fm)
+      {
+        const int32_t dims[2] = { smw, smh };
+        fwrite(dims, sizeof(int32_t), 2, fm);
+        fwrite(smask, sizeof(float), (size_t)smw * smh, fm);
+        fclose(fm);
+        g_rename(tmpm, mask_path);
+      }
+      g_free(tmpm);
+      // ownership stays with the caller's result: freeing here would
+      // leave r->subject_mask dangling and crash the first pipe run
+      // that consumes the freshly analyzed image
+    }
+    _vision_cache_prune();
+  }
+
+  r->json = json;
+  r->subject_mask = smask;
+  r->subject_w = smw;
+  r->subject_h = smh;
+  *out = r;
+  return DT_VISION_OK;
+
+unsupported:
+  if(thumb) dt_free_align(thumb);
+  g_free(r);
+  return DT_VISION_UNSUPPORTED;
+#else
+  g_free(r);
+  return DT_VISION_UNSUPPORTED;
+#endif
+}
+
+void dt_vision_result_free(dt_vision_result_t *r)
+{
+  if(!r) return;
+  g_free(r->json);
+  free(r->subject_mask);
+  g_free(r);
+}
+
+// -- exclusion mask ------------------------------------------------------------
+
+// soft disc splat: 1 inside 0.75r, cosine falloff to r, max-blended
+static void _splat_disc(float *mask, const int mw, const int mh, const float cx,
+                       const float cy, const float r_px)
+{
+  const int x0 = MAX(0, (int)floorf((cx - r_px)));
+  const int x1 = MIN(mw - 1, (int)ceilf((cx + r_px)));
+  const int y0 = MAX(0, (int)floorf((cy - r_px)));
+  const int y1 = MIN(mh - 1, (int)ceilf((cy + r_px)));
+  for(int y = y0; y <= y1; y++)
+    for(int x = x0; x <= x1; x++)
+    {
+      const float dx = x - cx, dy = y - cy;
+      const float d = sqrtf(dx * dx + dy * dy);
+      float v = 0.0f;
+      if(d <= 0.75f * r_px)
+        v = 1.0f;
+      else if(d < r_px)
+        v = 0.5f * (1.0f + cosf((float)M_PI * (d - 0.75f * r_px) / (0.25f * r_px)));
+      if(v > mask[(size_t)y * mw + x]) mask[(size_t)y * mw + x] = v;
+    }
+}
+
+// normalized (bottom-left) coords -> mask px (y flipped back to top-left)
+static void _region_to_mask(JsonArray *arr, const int mw, const int mh, float *mask,
+                           const float r_px)
+{
+  const guint n = json_array_get_length(arr);
+  if(n < 1) return;
+  // discs along the polyline and along the closing segment: eye/lip
+  // contours are closed, brows are open -- the closing disc on a brow
+  // lands on the brow itself, harmless for protection
+  for(guint i = 0; i <= n; i++)
+  {
+    JsonArray *p = json_array_get_array_element(arr, i % n);
+    JsonArray *q = json_array_get_array_element(arr, (i + 1) % n);
+    if(!p || !q) break;
+    const double px = json_array_get_double_element(p, 0);
+    const double py = json_array_get_double_element(p, 1);
+    const double qx = json_array_get_double_element(q, 0);
+    const double qy = json_array_get_double_element(q, 1);
+    const int steps = 1 + (int)sqrtf((float)((qx - px) * (qx - px) + (qy - py) * (qy - py)))
+                            / 0.004f;
+    for(int s = 0; s <= steps; s++)
+    {
+      const float t = (float)s / steps;
+      const float cx = (px + (qx - px) * t) * mw;
+      // stored y is TOP-left normalized: raster rows directly
+      const float cy = (float)(py + (qy - py) * t) * mh;
+      _splat_disc(mask, mw, mh, cx, cy, r_px);
+    }
+  }
+}
+
+// even-odd scanline fill of a closed polygon (normalized, top-left)
+// into the mask
+static void _fill_polygon(JsonArray *arr, const int mw, const int mh, float *mask)
+{
+  const guint n = json_array_get_length(arr);
+  if(n < 3) return;
+  float *xs = malloc(n * sizeof(float));
+  float *ys = malloc(n * sizeof(float));
+  if(!xs || !ys)
+  {
+    free(xs);
+    free(ys);
+    return;
+  }
+  float y0 = 1e9f, y1 = -1e9f;
+  for(guint i = 0; i < n; i++)
+  {
+    JsonArray *p = json_array_get_array_element(arr, i);
+    if(!p) continue;
+    xs[i] = json_array_get_double_element(p, 0) * mw;
+    ys[i] = json_array_get_double_element(p, 1) * mh;
+    y0 = MIN(y0, ys[i]);
+    y1 = MAX(y1, ys[i]);
+  }
+  const int iy0 = MAX(0, (int)floorf(y0));
+  const int iy1 = MIN(mh - 1, (int)ceilf(y1));
+  for(int y = iy0; y <= iy1; y++)
+  {
+    const float cy = y + 0.5f;
+    float xint[64];
+    int nx = 0;
+    for(guint i = 0; i < n && nx < 64; i++)
+    {
+      const float ay = ys[i], by = ys[(i + 1) % n];
+      if((ay <= cy && by > cy) || (by <= cy && ay > cy))
+      {
+        const float ax = xs[i], bx = xs[(i + 1) % n];
+        xint[nx++] = ax + (cy - ay) * (bx - ax) / (by - ay);
+      }
+    }
+    for(int i = 1; i < nx; i++)
+    {
+      const float v = xint[i];
+      int j = i - 1;
+      while(j >= 0 && xint[j] > v) { xint[j + 1] = xint[j]; j--; }
+      xint[j + 1] = v;
+    }
+    for(int i = 0; i + 1 < nx; i += 2)
+    {
+      const int xa = MAX(0, (int)ceilf(xint[i]));
+      const int xb = MIN(mw - 1, (int)floorf(xint[i + 1]));
+      for(int x = xa; x <= xb; x++) mask[(size_t)y * mw + x] = 1.0f;
+    }
+  }
+  free(xs);
+  free(ys);
+}
+
+static void _region_stats(JsonArray *arr, const int mw, const int mh, float *cx,
+                          float *cy, float *diag_px, float *height)
+{
+  const guint n = json_array_get_length(arr);
+  float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, sx = 0.0f, sy = 0.0f;
+  guint m = 0;
+  for(guint i = 0; i < n; i++)
+  {
+    JsonArray *p = json_array_get_array_element(arr, i);
+    if(!p) continue;
+    const float x = json_array_get_double_element(p, 0);
+    const float y = json_array_get_double_element(p, 1);
+    x0 = MIN(x0, x); x1 = MAX(x1, x);
+    y0 = MIN(y0, y); y1 = MAX(y1, y);
+    sx += x; sy += y; m++;
+  }
+  if(!m) { *diag_px = 0.0f; *height = 0.0f; *cx = 0.0f; *cy = 0.0f; return; }
+  *cx = (sx / m) * mw;
+  *cy = (sy / m) * mh;          // raster rows (top-left origin)
+  *diag_px = sqrtf((x1 - x0) * mw * (x1 - x0) * mw + (y1 - y0) * mh * (y1 - y0) * mh);
+  *height = y1 - y0;
+}
+
+// splat one landmark region. radius adapts to the region's own size
+// (0.55x bbox diagonal) -- a global constant cannot fit both a tight
+// face crop and a wide environmental portrait. Eyes additionally get a
+// big centroid disc and a second disc shifted toward the brow: the
+// upper LASH band sits ABOVE the eye contour, outside a contour-hugging
+// disc, and that is exactly what user testing flagged as unprotected.
+static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mask,
+                          const gboolean is_eye)
+{
+  float cx, cy, diag, hh;
+  _region_stats(arr, mw, mh, &cx, &cy, &diag, &hh);
+  const float r = MAX(3.0f, 0.55f * diag);
+  _region_to_mask(arr, mw, mh, mask, r);
+  if(is_eye && diag > 0.0f)
+  {
+    // lash band: ABOVE the contour toward the brow in image space, i.e.
+    // SMALLER raster rows (cy is already in flipped row space)
+    _splat_disc(mask, mw, mh, cx, cy, 0.80f * diag);
+    _splat_disc(mask, mw, mh, cx, cy - 0.45f * hh * mh, 0.70f * diag);
+  }
+}
+
+int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh)
+{
+  *mask = NULL;
+  *mw = 0;
+  *mh = 0;
+  dt_vision_result_t *r = NULL;
+  if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json) 
+  {
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+
+  JsonParser *parser = json_parser_new();
+  GError *err = NULL;
+  if(!json_parser_load_from_data(parser, r->json, -1, &err))
+  {
+    g_clear_error(&err);
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  JsonNode *root = json_parser_get_root(parser);
+  const int img_w = json_object_get_int_member(json_node_get_object(root), "width");
+  const int img_h = json_object_get_int_member(json_node_get_object(root), "height");
+  const int emw = DT_VISION_EXCL_WIDTH;
+  const int emh = img_w > 0 ? MAX(8, (int)((int64_t)emw * img_h / img_w)) : 288;
+
+  float *m = (float *)calloc((size_t)emw * emh, sizeof(float));
+  float *face = (float *)calloc((size_t)emw * emh, sizeof(float));
+  float *face_core = (float *)calloc((size_t)emw * emh, sizeof(float));
+  if(!m || !face || !face_core)
+  {
+    free(m);
+    free(face);
+    free(face_core);
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+
+  // smoothing domain decisions, from three rounds of user testing:
+  // 1. nothing outside the PERSON is ever touched (the hand-outline
+  //    bleed onto the background) -- the subject silhouette is a hard
+  //    protection below;
+  // 2. hair, fur trim, fabric weave and dots are NOT a legal domain --
+  //    and no LOCAL statistic can tell them from skin on real photos
+  //    (measured: cheek high-band energy 0.0202 vs brown hair 0.0190 --
+  //    the histograms fully overlap), so the default domain is the FACE
+  //    oval (faceContour filled, rim dilated so jaw/hairline boundary
+  //    strands land in the protection band instead of the fuzz zone);
+  // 3. eyes, brows and lips are always protected discs.
+  // Face-domain-first also matches how portrait retouching is actually
+  // used; a drawn blending mask can still be layered on top by the user
+  // for anything else.
+  JsonArray *faces = json_object_get_array_member(json_node_get_object(root), "faces");
+  gboolean have_face = FALSE;
+  if(faces)
+  {
+    static const gchar *regions[] = { "leftEye",    "rightEye",  "leftEyebrow",
+                                      "rightEyebrow", "outerLips", "innerLips" };
+    const guint nf = json_array_get_length(faces);
+    for(guint f = 0; f < nf; f++)
+    {
+      JsonObject *faceo = json_array_get_object_element(faces, f);
+      JsonObject *regs = json_object_get_object_member(faceo, "regions");
+      if(!regs) continue;
+      JsonArray *contour = json_object_get_array_member(regs, "faceContour");
+      if(contour && json_array_get_length(contour) >= 3)
+      {
+        _fill_polygon(contour, emw, emh, face);
+        // keep the pre-dilation fill: the rim ring below protects only
+        // the band around the oval, not the oval itself
+        memcpy(face_core, face, (size_t)emw * emh * sizeof(float));
+        float fcx, fcy, fdiag, fhh;
+        _region_stats(contour, emw, emh, &fcx, &fcy, &fdiag, &fhh);
+        const float dil = MAX(3.0f, 0.10f * fdiag);
+        const guint n = json_array_get_length(contour);
+        for(guint i = 0; i < n; i++)
+        {
+          JsonArray *p = json_array_get_array_element(contour, i);
+          if(!p) continue;
+          const float px = json_array_get_double_element(p, 0) * emw;
+          const float py = json_array_get_double_element(p, 1) * emh;
+          _splat_disc(face, emw, emh, px, py, dil);
+        }
+        have_face = TRUE;
+      }
+      for(guint ri = 0; ri < G_N_ELEMENTS(regions); ri++)
+      {
+        JsonArray *pts = json_object_get_array_member(regs, regions[ri]);
+        if(pts)
+          _splat_region(pts, emw, emh, m,
+                        strcmp(regions[ri], "leftEye") == 0
+                          || strcmp(regions[ri], "rightEye") == 0);
+      }
+      // bangs band: protect the fringe strip between the contour top and
+      // the brow line when its measured raw-gradient energy says fringe
+      // is actually there (a bare forehead must keep smoothing). The band
+      // is stored normalized in TOP-left raster convention
+      if(json_object_has_member(faceo, "bangs_energy")
+         && json_object_get_double_member(faceo, "bangs_energy") > 0.010
+         && json_object_has_member(faceo, "bangs_band"))
+      {
+        JsonArray *band = json_object_get_array_member(faceo, "bangs_band");
+        if(band && json_array_get_length(band) == 4)
+        {
+          const int bx0 = MAX(0, (int)(json_array_get_double_element(band, 0) * emw));
+          const int by0 = MAX(0, (int)(json_array_get_double_element(band, 1) * emh));
+          const int bx1 = MIN(emw - 1, (int)(json_array_get_double_element(band, 2) * emw));
+          const int by1 = MIN(emh - 1, (int)(json_array_get_double_element(band, 3) * emh));
+          // the band is intersected with the face oval: its rectangle
+          // spans the full contour width, and without the intersection
+          // it covered the temples/upper cheeks on fringed portraits --
+          // measured: the whole oval ended up protected
+          for(int y = by0; y <= by1; y++)
+            for(int x = bx0; x <= bx1; x++)
+              if(face_core[(size_t)y * emw + x] > 0.5f)
+                m[(size_t)y * emw + x] = 1.0f;
+        }
+      }
+    }
+  }
+  if(have_face)
+  {
+    // strand ring: the band around the oval (hairline stubble, jaw
+    // flyaways) stays protected, but skin elsewhere on the person is a
+    // legal domain -- face-domain-only smoothing contradicts user
+    // testing ("skin everywhere on the person is fair game") and,
+    // combined with the bangs band, left a sliver as the only smoothable
+    // area on fringed portraits
+    const size_t npx = (size_t)emw * emh;
+    for(size_t k = 0; k < npx; k++)
+    {
+      const float ring = face[k] - face_core[k];
+      if(ring > m[k]) m[k] = ring;
+    }
+  }
+  if(r->subject_mask && r->subject_w > 1 && r->subject_h > 1)
+  {
+    // outside the person = protected outright. The Vision mask has soft
+    // edges; remap to erode a little so the person's own rim does not
+    // become a half-protected smear band
+    const int sw = r->subject_w, sh = r->subject_h;
+    for(int y = 0; y < emh; y++)
+      for(int x = 0; x < emw; x++)
+      {
+        const float nx = (x + 0.5f) / emw;
+        const float ny = (y + 0.5f) / emh;
+        const float fx = nx * (sw - 1);
+        const float fy = ny * (sh - 1);
+        const int x0 = (int)fx, y0 = (int)fy;
+        const int x1 = MIN(sw - 1, x0 + 1), y1 = MIN(sh - 1, y0 + 1);
+        const float tx = fx - x0, ty = fy - y0;
+        const float a = r->subject_mask[(size_t)y0 * sw + x0];
+        const float b = r->subject_mask[(size_t)y0 * sw + x1];
+        const float c = r->subject_mask[(size_t)y1 * sw + x0];
+        const float d = r->subject_mask[(size_t)y1 * sw + x1];
+        const float s = a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
+        const float p = CLAMP((0.5f - s) / 0.38f, 0.0f, 1.0f);
+        if(p > m[(size_t)y * emw + x]) m[(size_t)y * emw + x] = p;
+      }
+  }
+  free(face);
+  free(face_core);
+  g_object_unref(parser);
+  dt_vision_result_free(r);
+
+  *mask = m;
+  *mw = emw;
+  *mh = emh;
+  return DT_VISION_OK;
+}

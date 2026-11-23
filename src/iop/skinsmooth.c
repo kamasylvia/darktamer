@@ -1,0 +1,928 @@
+/*
+    This file is part of darktable,
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/* SKINSMOOTH -- frequency-separation skin smoothing with automatic
+ * blemish repair.
+ *
+ * The math is the classic frequency-separation technique:
+ *
+ *   low  = blur(I, sigma(radius))
+ *   high = I - low                       (per channel)
+ *   mag  = max(|high_R|, |high_G|, |high_B|)   (shared window factor:
+ *                                              per-channel windows would
+ *                                              shift hue)
+ *   g(mag) = raised-cosine soft window centered on the detail threshold:
+ *            mag <= t*(1-w) -> 1 (attenuate), mag >= t*(1+w) -> 0 (keep)
+ *   out  = low + high * (1 - strength * g)
+ *
+ * so low-amplitude high frequencies (blemishes, noise) are attenuated
+ * while pores, hair and contours (large amplitude) pass through -- the
+ * anti-plastic key.
+ *
+ * On top of the attenuation, isolated LARGE-amplitude high-frequency
+ * blobs (pimples, spots: attenuating them would only soften them) are
+ * detected and repaired outright: at such pixels the high band is
+ * replaced by a local median of the surrounding high band, i.e. the
+ * blemish is filled from the surrounding skin. Detection uses the
+ * magnitude relative to the neighborhood maximum, plus a blob-size cap
+ * so hair strands and contours are never touched.
+ *
+ * The module works in whatever RGB space the pipe feeds it (it is a
+ * pure amplitude-domain filter); scene- and display-referred both work,
+ * the threshold t is linear-rec2020-normalized by the pipe scale.
+ * Spatial limiting rides darktable's standard blending masks.
+ */
+
+#include <gtk/gtk.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bauhaus/bauhaus.h"
+#include "common/box_filters.h"
+#include "common/colorspaces.h"
+#include "common/imagebuf.h"
+#include "common/math.h"
+#include "common/opencl.h"
+#include "control/control.h"
+#include "develop/develop.h"
+#include "develop/imageop.h"
+#include "develop/imageop_gui.h"
+#include "develop/tiling.h"
+#include "gui/accelerators.h"
+#include "gui/gtk.h"
+#include "iop/iop_api.h"
+#include "common/vision_bridge.h"
+
+DT_MODULE_INTROSPECTION(4, dt_iop_skinsmooth_params_t)
+
+#define MAX_RADIUS 100
+// median window radius for blemish repair (odd, in full-res px)
+#define MEDIAN_RADIUS 4
+
+typedef struct dt_iop_skinsmooth_params_t
+{
+  float radius;          // $MIN: 1.0 $MAX: 30.0 $DEFAULT: 6.0 $DESCRIPTION: "radius"
+  float strength;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 60.0 $DESCRIPTION: "strength"
+  float detail;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 70.0 $DESCRIPTION: "detail preserve"
+  float blemish;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 40.0 $DESCRIPTION: "blemish repair"
+  float skingate;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "skin tone gate"
+  float protect;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "face feature protect"
+  float edge;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "edge preserve"
+  float texture;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "texture restore"
+} dt_iop_skinsmooth_params_t;
+
+typedef struct dt_iop_skinsmooth_gui_data_t
+{
+  GtkWidget *radius, *strength, *detail, *blemish, *skingate, *protect, *edge, *texture;
+} dt_iop_skinsmooth_gui_data_t;
+
+typedef struct dt_iop_skinsmooth_data_t
+{
+  float radius;
+  float strength;
+  float detail;
+  float blemish;
+  float skingate;
+  float protect;
+  float edge_eps;    // guided-filter edge threshold (log2 luminance var)
+  float texture;     // 0..100 skin-texture restore fraction
+  // lazily fetched face-feature exclusion mask (Vision bridge), cached
+  // per pipe node for this image
+  float *excl;
+  int32_t excl_w, excl_h;
+  int32_t excl_imgid;
+} dt_iop_skinsmooth_data_t;
+
+typedef struct dt_iop_skinsmooth_global_data_t
+{
+  int kernel_skinsmooth_blur_h;
+  int kernel_skinsmooth_blur_v;
+  int kernel_skinsmooth_prep;
+  int kernel_skinsmooth_mix;
+} dt_iop_skinsmooth_global_data_t;
+
+const char *name()
+{
+  return _("skinsmooth");
+}
+
+const char **description(dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("frequency-separation skin smoothing"
+                                        " with automatic blemish repair"),
+                                _("corrective"),
+                                _("linear or non-linear, RGB, scene-referred"),
+                                _("frequential, RGB"),
+                                _("special, RGB, scene-referred"));
+}
+
+int flags()
+{
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING
+         | IOP_FLAGS_ALLOW_TILING;
+}
+
+int default_group()
+{
+  return IOP_GROUP_CORRECT | IOP_GROUP_EFFECTS;
+}
+
+int default_colorspace(dt_iop_module_t *self,
+                       dt_dev_pixelpipe_t *pipe,
+                       dt_dev_pixelpipe_iop_t *piece)
+{
+  return IOP_CS_RGB;
+}
+
+int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version,
+                  void **new_params, int32_t *new_size, int *new_version)
+{
+  // field-by-field migration: the old sizeof-minus-N memcpy trick
+  // silently assumes the struct still has the OLD version's layout, and
+  // every new slider turns that into an over-read of the stored blob.
+  // v1 = 4 floats, v2 = +skingate, v3 = +protect, v4 = +edge +texture
+  if(old_version >= 1 && old_version <= 3)
+  {
+    const float *o = (const float *)old_params;
+    dt_iop_skinsmooth_params_t *p = calloc(1, sizeof(dt_iop_skinsmooth_params_t));
+    p->radius = o[0];
+    p->strength = o[1];
+    p->detail = o[2];
+    p->blemish = o[3];
+    p->skingate = old_version >= 2 ? o[4] : 100.0f;
+    p->protect = old_version >= 3 ? o[5] : 100.0f;
+    p->edge = 50.0f;
+    p->texture = 0.0f;
+    *new_params = p;
+    *new_size = sizeof(dt_iop_skinsmooth_params_t);
+    *new_version = 4;
+    return 0;
+  }
+  return 1;
+}
+
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  dt_iop_skinsmooth_data_t *d = piece->data;
+
+  const int rad = (int)ceilf(d->radius * roi_in->scale / piece->iscale);
+  const float sigma = sqrtf((rad * (rad + 1) * BOX_ITERATIONS + 2) / 3.0f);
+  const int wdh = ceilf(3.0f * sigma);
+
+  tiling->factor = 2.5f;               // in + out + low + high
+  tiling->factor_cl = 3.5f;            // in + out + tmp(low) + hi
+  tiling->maxbuf = 1.0f;
+  tiling->overhead = 0;
+  tiling->overlap = wdh;
+  tiling->align = 1;
+}
+
+// -- shared parameter math -------------------------------------------------
+
+// -- shared parameter math -------------------------------------------------
+
+// box-mean iterations -> equivalent gaussian sigma (highpass.c:108 cite)
+static float _radius_sigma(const float radius_px)
+{
+  const int rad = MAX(1, (int)ceilf(radius_px));
+  return sqrtf((rad * (rad + 1) * BOX_ITERATIONS + 2) / 3.0f);
+}
+
+// the raised-cosine attenuation window; t = detail threshold,
+// w = fixed transition half-width ratio (soft window, no hard cut)
+static inline float _atten_window(const float mag, const float t, const float w)
+{
+  const float lo = t * (1.0f - w);
+  const float hi = t * (1.0f + w);
+  if(mag <= lo) return 1.0f;
+  if(mag >= hi) return 0.0f;
+  return 0.5f * (1.0f + cosf((float)M_PI_F * (mag - lo) / (hi - lo)));
+}
+
+// -- CPU path ---------------------------------------------------------------
+
+#ifndef HAVE_MATH_CORE
+
+// soft falling band (1 below lo, 0 above hi, raised-cosine between) and
+// its rising twin -- the same shape as _atten_window, used by the gate
+static inline float _soft_band(const float x, const float lo, const float hi)
+{
+  if(x <= lo) return 1.0f;
+  if(x >= hi) return 0.0f;
+  return 0.5f * (1.0f + cosf((float)M_PI_F * (x - lo) / (hi - lo)));
+}
+
+static inline float _soft_rise(const float x, const float lo, const float hi)
+{
+  return 1.0f - _soft_band(x, lo, hi);
+}
+
+// traditional skin-tone gate from working-space RGB: rg-chromaticity
+// ellipse around the skin cluster times a distance-from-grey saturation
+// gate. 1 = skin-like, 0 = elsewhere. The ellipse only excludes wild
+// hues and the saturation ramp completes by 0.03 (measured working-space
+// skin sits at sat 0.02-0.04 -- the earlier ramps rejected half the
+// face); deep saturated red stays out via the saturation gate alone.
+// The Vision mask does the actual domain work. Chroma ratios keep hue
+// roughly stable across the linear/display working spaces the module can
+// run in. Must stay in sync with the Rust core (rust/math-core
+// skin_factor) and the skinsmooth_mix kernel.
+static inline float _skin_factor(const float r, const float g, const float b)
+{
+  const float s = r + g + b + 1e-9f;
+  const float cr = r / s;
+  const float cb = b / s;
+  const float sat = sqrtf((cr - 1.0f / 3.0f) * (cr - 1.0f / 3.0f)
+                          + (cb - 1.0f / 3.0f) * (cb - 1.0f / 3.0f));
+  const float dr = (cr - 0.44f) / 0.13f;
+  const float db = (cb - 0.32f) / 0.10f;
+  const float d = sqrtf(dr * dr + db * db);
+  // two jobs only: wild hues and deeply saturated red -- see the Rust
+  // core for the measured rationale (shadow-skin allow was 0.29-0.51)
+  return _soft_band(d, 1.2f, 2.0f) * _soft_band(sat, 0.15f, 0.25f);
+}
+
+// bilinear sample of the (bottom-left normalized) exclusion mask
+static inline float _excl_sample(const float *const restrict excl, const int emw,
+                                 const int emh, const float nx, const float ny)
+{
+  if(!excl || emw <= 1 || emh <= 1) return 0.0f;
+  // the mask is raster top-left: sample rows directly
+  const float fx = nx * (emw - 1);
+  const float fy = ny * (emh - 1);
+  const int x0 = (int)fx, y0 = (int)fy;
+  const int x1 = MIN(emw - 1, x0 + 1), y1 = MIN(emh - 1, y0 + 1);
+  const float tx = fx - x0, ty = fy - y0;
+  const float a = excl[(size_t)y0 * emw + x0], b = excl[(size_t)y0 * emw + x1];
+  const float c = excl[(size_t)y1 * emw + x0], dd = excl[(size_t)y1 * emw + x1];
+  return a + (b - a) * tx + (c - a) * ty + (a - b - c + dd) * tx * ty;
+}
+
+// per-pixel mix: attenuation + isolated-blob repair. in/high/low are
+// full 4ch float buffers (alpha passthrough), hmask is the repair mask
+// produced by the blob pass (0 = repair here, 1 = keep); skingate mixes
+// the per-pixel gate into the attenuation budget (0 = whole frame, 1 =
+// skin-like chroma only); excl/protect multiply the attenuation budget
+// down inside the Vision face-feature exclusion zones
+static void _skin_mix(const float *const restrict in,
+                      const float *const restrict low,
+                      const float *const restrict high,
+                      const float *const restrict hmask,
+                      float *const restrict out,
+                      const size_t npixels,
+                      const int iw,
+                      const int ih,
+                      const int ox,
+                      const int oy,
+                      const int width,
+                      const int height,
+                      const float strength,
+                      const float t,
+                      const float w,
+                      const float skingate,
+                      const float protect,
+                      const float texture,
+                      const float *const restrict excl,
+                      const int excl_w,
+                      const int excl_h,
+                      const float gscale)
+{
+  const float beta = texture / 100.0f;
+  // iterate the OUTPUT rectangle; the source pixel sits at (ox+x, oy+y)
+  // inside the input roi (which carries the tiling overlap margin)
+  DT_OMP_FOR()
+  for(int py = 0; py < height; py++)
+  {
+    const int sy = py + oy;
+    for(int px = 0; px < width; px++)
+    {
+    const int sx = px + ox;
+    const size_t k = (size_t)sy * iw + sx;
+    const size_t ko = (size_t)py * width + px;
+    const float *i = in + 4 * k;
+    const float *lo = low + 4 * k;
+    const float *hi = high + 4 * k;
+    const float mag = MAX(MAX(fabsf(hi[0]), fabsf(hi[1])), fabsf(hi[2]));
+    const float g = _atten_window(mag, t, w);
+    const float allow = 1.0f - skingate * (1.0f - _skin_factor(i[0], i[1], i[2]));
+    // structure gate (same constants as the Rust core / mix kernel):
+    // coherent structures -- hair, fabric weave, fur, object edges --
+    // keep their high band; only low-gradient skin texture smooths
+    const int xr = sx < iw - 1 ? sx + 1 : sx, xl = sx > 0 ? sx - 1 : sx;
+    const int yr = sy < ih - 1 ? sy + 1 : sy, yl = sy > 0 ? sy - 1 : sy;
+    const float lxr = 0.22f * low[4 * ((size_t)sy * iw + xr) + 0]
+                      + 0.61f * low[4 * ((size_t)sy * iw + xr) + 1]
+                      + 0.17f * low[4 * ((size_t)sy * iw + xr) + 2];
+    const float lxl = 0.22f * low[4 * ((size_t)sy * iw + xl) + 0]
+                      + 0.61f * low[4 * ((size_t)sy * iw + xl) + 1]
+                      + 0.17f * low[4 * ((size_t)sy * iw + xl) + 2];
+    const float lyr = 0.22f * low[4 * ((size_t)yr * iw + sx) + 0]
+                      + 0.61f * low[4 * ((size_t)yr * iw + sx) + 1]
+                      + 0.17f * low[4 * ((size_t)yr * iw + sx) + 2];
+    const float lyl = 0.22f * low[4 * ((size_t)yl * iw + sx) + 0]
+                      + 0.61f * low[4 * ((size_t)yl * iw + sx) + 1]
+                      + 0.17f * low[4 * ((size_t)yl * iw + sx) + 2];
+    const float gmag = sqrtf((lxr - lxl) * (lxr - lxl) + (lyr - lyl) * (lyr - lyl));
+    const float struct_allow = _soft_band(gmag, 0.3f * gscale, 1.0f * gscale);
+    const float exclv = excl ? _excl_sample(excl, excl_w, excl_h,
+                                           ((float)sx + 0.5f) / iw,
+                                           ((float)sy + 0.5f) / ih)
+                             : 0.0f;
+    const float keep = strength * g * hmask[k] * allow * struct_allow
+                       * (1.0f - protect * exclv);
+    // texture restore: skin-gated fraction of the attenuated band back
+    const float att = (1.0f - keep) + beta * keep * allow;
+    float *o = out + 4 * ko;
+    for(int c = 0; c < 3; c++)
+      // low/high are log2: the mix runs there, convert back to linear
+      o[c] = exp2f(lo[c] + hi[c] * att);
+    o[3] = i[3];
+    }
+  }
+}
+
+// detect isolated large-amplitude high-frequency blobs (pimples, spots)
+// and mark them for repair; small scattered noise and connected structures
+// (hair, contours) are left alone. mark = 1.0 keeps the high band,
+// 0.0 replaces it with the local median of the high magnitude neighbors.
+// The repair only fires on skin-toned low-band context: a catchlight sits
+// on the neutral iris, a pimple on skin -- without this the eye highlights
+// get median-filled away (skingate 0 keeps the old behavior).
+static void _blemish_detect(float *const restrict high,
+                            const float *const restrict low,
+                            float *const restrict hmask,
+                            const int width, const int height,
+                            const float t,
+                            const float blemish,
+                            const float skingate,
+                            const int R,
+                            const float *const restrict excl,
+                            const int excl_w, const int excl_h,
+                            const float protect)
+{
+  if(blemish <= 0.0f)
+  {
+    for(size_t k = 0; k < (size_t)width * height; k++) hmask[k] = 1.0f;
+    return;
+  }
+
+  const size_t npixels = (size_t)width * height;
+
+  // magnitude map
+  float *const mag = malloc(npixels * sizeof(float));
+  for(size_t k = 0; k < npixels; k++)
+  {
+    const float *hi = high + 4 * k;
+    mag[k] = MAX(MAX(fabsf(hi[0]), fabsf(hi[1])), fabsf(hi[2]));
+  }
+
+  DT_OMP_FOR()
+  for(int y = 0; y < height; y++)
+  {
+    for(int x = 0; x < width; x++)
+    {
+      const size_t k = (size_t)y * width + x;
+      const float m = mag[k];
+      hmask[k] = 1.0f;
+      // candidate blemish: above the keep threshold (the attenuation
+      // window would not touch it) and strong in absolute terms
+      if(m <= t * 1.0f) continue;
+
+      // neighborhood stats (Chebyshev window 2R+1), excluding self
+      float sum = 0.0f, sum2 = 0.0f, mx = 0.0f;
+      int n = 0;
+      const int y0 = MAX(0, y - R), y1 = MIN(height - 1, y + R);
+      const int x0 = MAX(0, x - R), x1 = MIN(width - 1, x + R);
+      for(int yy = y0; yy <= y1; yy++)
+        for(int xx = x0; xx <= x1; xx++)
+        {
+          if(xx == x && yy == y) continue;
+          const float v = mag[(size_t)yy * width + xx];
+          sum += v; sum2 += v * v; n++;
+          if(v > mx) mx = v;
+        }
+      if(n < 8) continue;
+      const float mean = sum / n;
+      const float var = sum2 / n - mean * mean;
+      // isolated spike: self >> local mean AND local max (no equally
+      // strong neighbor), over a locally smooth area (low variance)
+      const float contrast = m / (mean + 1e-6f);
+      const float isolation = m / (mx + 1e-6f);
+      if(contrast < 2.0f || isolation < 0.7f || var > m * m) continue;
+
+      // gated by the user's blemish strength (magnitude threshold ramps
+      // with blemish: 0 -> never, 100 -> always above the soft floor)
+      const float gate = t * (0.5f + blemish);
+      if(m < gate) continue;
+
+      // skin-toned context only (catchlights on the neutral iris/sclera
+      // must survive; a pimple sits on skin)
+      if(skingate > 0.0f)
+      {
+        // low is log2: chroma ratios need linear values
+        const float skin_allow = 1.0f - skingate * (1.0f - _skin_factor(exp2f(low[4 * k]), exp2f(low[4 * k + 1]), exp2f(low[4 * k + 2])));
+        if(skin_allow < 0.5f) continue;
+      }
+
+      // face/person exclusion wins over the repair: a bright dot on tulle
+      // or a velvet fold highlight is exactly the kind of isolated spike
+      // the detector fires on, and user testing refuses to median-fill it
+      if(excl && protect * _excl_sample(excl, excl_w, excl_h,
+                                        (x + 0.5f) / width, (y + 0.5f) / height) >= 0.5f)
+        continue;
+
+      hmask[k] = 0.0f;
+    }
+  }
+  free(mag);
+
+  // repair: replace the high band at marked spots with a local median of
+  // the (unmarked) high band, per channel -- fills the blemish from the
+  // surrounding skin
+  const int R2 = R;
+  float *const tmp = malloc(npixels * 4 * sizeof(float));
+  memcpy(tmp, high, npixels * 4 * sizeof(float));
+  DT_OMP_FOR()
+  for(int y = 0; y < height; y++)
+    for(int x = 0; x < width; x++)
+    {
+      const size_t k = (size_t)y * width + x;
+      if(hmask[k] > 0.5f) continue;
+      float med[3] = { 0.0f, 0.0f, 0.0f };
+      for(int c = 0; c < 3; c++)
+      {
+        float vals[9 * 9];   // (2*MEDIAN_RADIUS+1)^2, MEDIAN_RADIUS = 4
+        int n = 0;
+        const int y0 = MAX(0, y - R2), y1 = MIN(height - 1, y + R2);
+        const int x0 = MAX(0, x - R2), x1 = MIN(width - 1, x + R2);
+        for(int yy = y0; yy <= y1; yy++)
+          for(int xx = x0; xx <= x1; xx++)
+          {
+            const size_t kk = (size_t)yy * width + xx;
+            if(hmask[kk] > 0.5f)   // only unblemished neighbors
+              vals[n++] = tmp[4 * kk + c];
+          }
+        if(n > 0)
+        {
+          // small-n insertion sort + pick middle
+          for(int a = 1; a < n; a++)
+          {
+            const float v = vals[a];
+            int b = a - 1;
+            while(b >= 0 && vals[b] > v) { vals[b + 1] = vals[b]; b--; }
+            vals[b + 1] = v;
+          }
+          med[c] = vals[n / 2];
+        }
+      }
+      high[4 * k + 0] = med[0];
+      high[4 * k + 1] = med[1];
+      high[4 * k + 2] = med[2];
+    }
+  free(tmp);
+}
+
+#endif // HAVE_MATH_CORE (CPU helpers)
+
+#ifdef HAVE_MATH_CORE
+// Rust math core (rust/math-core): the whole CPU pipeline lives there;
+// declared here without a header -- the symbol comes from the staticlib
+// linked into lib_darktable.
+void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
+                                int ox, int oy, int width, int height,
+                                float radius, float strength, float detail,
+                                float blemish, float skingate, float protect,
+                                const float *excl, int excl_w, int excl_h,
+                                float gscale, float edge_eps, float texture);
+#endif
+
+void process(dt_iop_module_t *self,
+             dt_dev_pixelpipe_iop_t *piece,
+             const void *const ivoid,
+             void *const ovoid,
+             const dt_iop_roi_t *const roi_in,
+             const dt_iop_roi_t *const roi_out)
+{
+  if(!dt_iop_have_required_input_format(4, self, piece->colors,
+                                        ivoid, ovoid, roi_in, roi_out))
+    return;
+  dt_iop_skinsmooth_data_t *d = piece->data;
+  const float *const in = (float *)ivoid;
+  float *out = (float *)ovoid;
+
+  // the input roi includes the tiling overlap margin; the result is
+  // written for the roi_out rectangle at its offset inside the input
+  const int iw = roi_in->width;
+  const int ih = roi_in->height;
+  const int ox = roi_out->x - roi_in->x;
+  const int oy = roi_out->y - roi_in->y;
+  const int width = roi_out->width;
+  const int height = roi_out->height;
+
+  // the structure-gate thresholds scale with the pipe like the detail
+  // threshold, so the darkroom preview gates match the export gate
+  const float gscale = roi_in->scale / piece->iscale;
+
+  // face-feature protection: fetch once per image per pipe node
+  float *excl = NULL;
+  int32_t ew = 0, eh = 0;
+  if(d->protect > 0.0f)
+  {
+    const int32_t imgid = piece->pipe->image.id;
+    if(d->excl_imgid != imgid)
+    {
+      free(d->excl);
+      d->excl = NULL;
+      d->excl_w = d->excl_h = 0;
+      // unsupported/error -> NULL mask, remembered for this image
+      dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h);
+      d->excl_imgid = imgid;
+    }
+    if(d->protect > 0.0f && d->excl)
+    {
+      excl = d->excl;
+      ew = d->excl_w;
+      eh = d->excl_h;
+    }
+  }
+
+#ifdef HAVE_MATH_CORE
+  // Rust math core (GUI scale params 0..100 are normalized inside)
+  dt_math_skinsmooth_process(in, out, iw, ih, ox, oy, width, height,
+                             d->radius * gscale, d->strength, d->detail,
+                             d->blemish, d->skingate, d->protect, excl, ew, eh,
+                             gscale, d->edge_eps, d->texture);
+#else
+  const size_t npixels = (size_t)iw * ih;
+
+  const int rad = MAX(1, (int)ceilf(d->radius * gscale));
+  const int Rmed = MAX(2, (int)roundf(4.0f * rad / 6.0f));
+
+  float *const low = malloc(npixels * 4 * sizeof(float));
+  float *const high = malloc(npixels * 4 * sizeof(float));
+  float *const hmask = malloc(npixels * sizeof(float));
+  float *const stat1 = malloc(npixels * 4 * sizeof(float));
+  float *const stat2 = malloc(npixels * 4 * sizeof(float));
+
+  // work in log2 space (proportional contrast): scene-linear skin high
+  // band is ~0.001 and smoothing it away is invisible. the color gates
+  // still need linear ratios -- _skin_mix receives `in` unchanged and
+  // converts the mixed result back with exp2 itself
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels * 4; k++)
+  {
+    const float lg = log2f(MAX(in[k], 1e-6f));
+    high[k] = lg; // temporary: log2(in) lives here until high is built
+  }
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels; k++)
+  {
+    const float y = 0.22f * high[4 * k] + 0.61f * high[4 * k + 1]
+                    + 0.17f * high[4 * k + 2];
+    low[4 * k + 3] = high[4 * k + 3];
+    for(int c = 0; c < 3; c++)
+    {
+      low[4 * k + c] = high[4 * k + c];
+      stat1[4 * k + c] = y;
+      stat2[4 * k + c] = y * y;
+    }
+  }
+  dt_box_mean(low, ih, iw, 4, rad, 1);
+  dt_box_mean(stat1, ih, iw, 4, rad, 1);
+  dt_box_mean(stat2, ih, iw, 4, rad, 1);
+  // guided combine: low currently holds meanI, high still holds log(in)
+  DT_OMP_FOR()
+  for(size_t k = 0; k < npixels; k++)
+  {
+    const float mean_y = stat1[4 * k];
+    const float cov = MAX(0.0f, stat2[4 * k] - mean_y * mean_y);
+    const float a = cov / (cov + d->edge_eps);
+    const float b_y = 0.0f; // b is per channel below
+    (void)b_y;
+    for(int c = 0; c < 3; c++)
+    {
+      const float mean_ic = low[4 * k + c];
+      const float b = mean_ic - a * mean_y;
+      const float lg = high[4 * k + c];
+      low[4 * k + c] = a * lg + b;
+      high[4 * k + c] = lg - low[4 * k + c];
+    }
+  }
+
+  // detail threshold: parameter 0..100 maps onto the high-band amplitude
+  // range; the pipe scale keeps it resolution-independent
+  const float t = (d->detail / 100.0f) * 0.42f * gscale + 0.06f; // log2-domain band
+  const float w = 0.25f;
+  const float strength = d->strength / 100.0f;
+
+  _blemish_detect(high, low, hmask, iw, ih, t, d->blemish / 100.0f,
+                  d->skingate / 100.0f, Rmed, excl, ew, eh, d->protect / 100.0f);
+
+  _skin_mix(in, low, high, hmask, out, npixels, iw, ih, ox, oy, width, height,
+            strength, t, w, d->skingate / 100.0f, d->protect / 100.0f,
+            d->texture, excl, ew, eh, gscale);
+
+  free(hmask);
+  free(stat2);
+  free(stat1);
+  free(high);
+  free(low);
+#endif
+}
+
+// -- OpenCL path -------------------------------------------------------------
+
+#ifdef HAVE_OPENCL
+int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
+               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+{
+  dt_iop_skinsmooth_data_t *d = piece->data;
+  dt_iop_skinsmooth_global_data_t *gd = self->global_data;
+
+  cl_int err = DT_OPENCL_DEFAULT_ERROR;
+  cl_mem dev_low = NULL;
+  cl_mem dev_high = NULL;
+  cl_mem dev_log = NULL;
+  cl_mem dev_log2 = NULL;
+  cl_mem dev_m = NULL;
+  cl_mem dev_excl = NULL;
+
+  const int devid = piece->pipe->devid;
+  // the input image covers the roi including the tiling overlap; the
+  // mix writes the roi_out rectangle at its offset inside it
+  const int iw = roi_in->width;
+  const int ih = roi_in->height;
+  const int ox = roi_out->x - roi_in->x;
+  const int oy = roi_out->y - roi_in->y;
+  const int width = roi_out->width;
+  const int height = roi_out->height;
+  const float gscale = roi_in->scale / piece->iscale;
+
+  const int rad = MAX(1, (int)ceilf(d->radius * gscale));
+  const float sigma = _radius_sigma(rad);
+
+  // gaussian kernel weights (separable, matches the box-mean approximation
+  // closely enough for the OpenCL leg at the same sigma)
+  const int wdh = ceilf(3.0f * sigma);
+  const int wd = 2 * wdh + 1;
+  const size_t mat_size = (size_t)wd * sizeof(float);
+  float *mat = malloc(mat_size);
+  float *m = mat + wdh;
+  float weight = 0.0f;
+  for(int l = -wdh; l <= wdh; l++) weight += m[l] = expf(-(l * l) / (2.f * sigma * sigma));
+  for(int l = -wdh; l <= wdh; l++) m[l] /= weight;
+
+  const float t = (d->detail / 100.0f) * 0.42f * gscale + 0.06f; // log2-domain band
+  const float w = 0.25f;
+  const float strength = d->strength / 100.0f;
+  const float blemish = d->blemish / 100.0f;
+  const float skingate = d->skingate / 100.0f;
+  const float protect = d->protect / 100.0f;
+  const float edge_eps = d->edge_eps;
+  const float texture = d->texture;
+  const int R = MAX(2, (int)roundf(4.0f * rad / 6.0f));
+
+  // face-feature exclusion: same lazy cache as the CPU path
+  float *excl = NULL;
+  int32_t ew = 0, eh = 0;
+  if(d->protect > 0.0f)
+  {
+    const int32_t imgid = piece->pipe->image.id;
+    if(d->excl_imgid != imgid)
+    {
+      free(d->excl);
+      d->excl = NULL;
+      d->excl_w = d->excl_h = 0;
+      dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h);
+      d->excl_imgid = imgid;
+    }
+    if(d->excl)
+    {
+      excl = d->excl;
+      ew = d->excl_w;
+      eh = d->excl_h;
+    }
+  }
+  if(excl)
+  {
+    dev_excl = dt_opencl_copy_host_to_device_constant(devid, (size_t)ew * eh * sizeof(float), excl);
+    if(dev_excl == NULL)
+    {
+      // no device room for the exclusion mask: degrade to no protection
+      excl = NULL;
+      ew = eh = 0;
+    }
+  }
+
+  int hblocksize;
+  dt_opencl_local_buffer_t hlocopt
+    = (dt_opencl_local_buffer_t){ .xoffset = 2 * wdh, .xfactor = 1, .yoffset = 0, .yfactor = 1,
+                                  .cellsize = sizeof(float) * 4, .overhead = 0,
+                                  .sizex = 1 << 16, .sizey = 1 };
+  hblocksize = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_h, &hlocopt)
+                 == CL_SUCCESS ? hlocopt.sizex : 1;
+
+  int vblocksize;
+  dt_opencl_local_buffer_t vlocopt
+    = (dt_opencl_local_buffer_t){ .xoffset = 1, .xfactor = 1, .yoffset = 2 * wdh, .yfactor = 1,
+                                  .cellsize = sizeof(float) * 4, .overhead = 0,
+                                  .sizex = 1, .sizey = 1 << 16 };
+  vblocksize = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_v, &vlocopt)
+                 == CL_SUCCESS ? vlocopt.sizey : 1;
+
+  dev_low = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
+  if(dev_low == NULL) goto error;
+  dev_high = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
+  if(dev_high == NULL) goto error;
+  dev_log = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
+  if(dev_log == NULL) goto error;
+  dev_log2 = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
+  if(dev_log2 == NULL) goto error;
+  dev_m = dt_opencl_copy_host_to_device_constant(devid, mat_size, mat);
+  if(dev_m == NULL) goto error;
+
+  // guided-filter statistics, over the full input roi so the tile
+  // borders get a correct low band from the overlap margin:
+  // prep writes (logRGB, Y) into dev_log and Y*Y into dev_log2; three
+  // separable blur chains then give meanI (dev_low.rgb), meanY
+  // (dev_low.w) and meanY*meanY (dev_high.r) -- the mix kernel combines
+  // them into a = cov/(cov+eps) and low = a*log(in) + meanI - a*meanY
+  size_t sizes[2], local[2];
+  sizes[0] = ROUNDUPDWD(iw, devid); sizes[1] = ROUNDUPDHT(ih, devid);
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_prep,
+    iw, ih,
+    CLARG(dev_in), CLARG(dev_log), CLARG(dev_log2));
+  if(err != CL_SUCCESS) goto error;
+
+  local[0] = hblocksize; local[1] = 1;
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
+    CLARG(dev_log), CLARG(dev_low),
+    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+    CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
+  if(err != CL_SUCCESS) goto error;
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
+    CLARG(dev_log2), CLARG(dev_high),
+    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+    CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
+  if(err != CL_SUCCESS) goto error;
+
+  sizes[0] = ROUNDUPDWD(iw, devid); sizes[1] = ROUNDUPDHT(ih, devid);
+  local[0] = 1; local[1] = vblocksize;
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
+    CLARG(dev_low), CLARG(dev_low),
+    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+    CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
+  if(err != CL_SUCCESS) goto error;
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
+    CLARG(dev_high), CLARG(dev_high),
+    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+    CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
+  if(err != CL_SUCCESS) goto error;
+
+  // mix: hi = in - low computed in the kernel; the blurred band lives in
+  // dev_high after the v pass; blemish detection and the mix are fused in
+  // that one pass (the repair window is small, R=4). the kernel covers
+  // the roi_out rectangle and samples the input at the offset inside it
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_mix,
+    width, height,
+    CLARG(dev_in), CLARG(dev_low), CLARG(dev_high), CLARG(dev_excl), CLARG(dev_out),
+    CLARG(iw), CLARG(ih), CLARG(ox), CLARG(oy), CLARG(width), CLARG(height),
+    CLARG(strength), CLARG(t), CLARG(w),
+    CLARG(blemish), CLARG(skingate), CLARG(protect),
+    CLARG(gscale), CLARG(ew), CLARG(eh), CLARG(R), CLARG(edge_eps), CLARG(texture));
+  if(err != CL_SUCCESS) goto error;
+
+error:
+  dt_opencl_release_mem_object(dev_excl);
+  dt_opencl_release_mem_object(dev_m);
+  dt_opencl_release_mem_object(dev_log2);
+  dt_opencl_release_mem_object(dev_log);
+  dt_opencl_release_mem_object(dev_high);
+  dt_opencl_release_mem_object(dev_low);
+  free(mat);
+  return err;
+}
+#endif
+
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_skinsmooth_params_t *p = (dt_iop_skinsmooth_params_t *)p1;
+  dt_iop_skinsmooth_data_t *d = piece->data;
+
+  d->radius = p->radius;
+  d->strength = p->strength;
+  d->detail = p->detail;
+  d->blemish = p->blemish;
+  d->skingate = p->skingate;
+  d->protect = p->protect;
+  // the slider is a 0..100 percentage; the filter wants log2-luminance
+  // variance: 0 -> 1e-3 (blur everything), 100 -> 1e-1 (barely smooth)
+  d->edge_eps = 0.001f * powf(10.0f, p->edge / 50.0f);
+  d->texture = p->texture;
+}
+
+void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->data = calloc(1, sizeof(dt_iop_skinsmooth_data_t));
+}
+
+void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_skinsmooth_data_t *d = piece->data;
+  free(d->excl);
+  free(piece->data);
+  piece->data = NULL;
+}
+
+void init_global(dt_iop_module_so_t *self)
+{
+  const int program = 201; // skinsmooth.cl, from programs.conf (fork slot above upstream entries)
+  dt_iop_skinsmooth_global_data_t *gd = malloc(sizeof(dt_iop_skinsmooth_global_data_t));
+  self->data = gd;
+  gd->kernel_skinsmooth_blur_h = dt_opencl_create_kernel(program, "skinsmooth_blur_h");
+  gd->kernel_skinsmooth_blur_v = dt_opencl_create_kernel(program, "skinsmooth_blur_v");
+  gd->kernel_skinsmooth_prep = dt_opencl_create_kernel(program, "skinsmooth_prep");
+  gd->kernel_skinsmooth_mix = dt_opencl_create_kernel(program, "skinsmooth_mix");
+}
+
+void cleanup_global(dt_iop_module_so_t *self)
+{
+  dt_iop_skinsmooth_global_data_t *gd = self->data;
+  dt_opencl_free_kernel(gd->kernel_skinsmooth_blur_h);
+  dt_opencl_free_kernel(gd->kernel_skinsmooth_blur_v);
+  dt_opencl_free_kernel(gd->kernel_skinsmooth_prep);
+  dt_opencl_free_kernel(gd->kernel_skinsmooth_mix);
+  free(self->data);
+  self->data = NULL;
+}
+
+void gui_init(dt_iop_module_t *self)
+{
+  dt_iop_skinsmooth_gui_data_t *g = IOP_GUI_ALLOC(skinsmooth);
+
+  g->radius = dt_bauhaus_slider_from_params(self, N_("radius"));
+  gtk_widget_set_tooltip_text(g->radius, _("frequency-separation radius; larger smooths wider blemishes"));
+
+  g->strength = dt_bauhaus_slider_from_params(self, N_("strength"));
+  dt_bauhaus_slider_set_format(g->strength, "%");
+  gtk_widget_set_tooltip_text(g->strength, _("how hard small-amplitude high frequencies are attenuated"));
+
+  g->detail = dt_bauhaus_slider_from_params(self, N_("detail"));
+  dt_bauhaus_slider_set_format(g->detail, "%");
+  gtk_widget_set_tooltip_text(g->detail, _("amplitudes above this threshold (pores, hair, contours) are kept"));
+
+  g->blemish = dt_bauhaus_slider_from_params(self, N_("blemish"));
+  dt_bauhaus_slider_set_format(g->blemish, "%");
+  gtk_widget_set_tooltip_text(g->blemish, _("detect isolated spots (pimples, marks) and fill them"
+                                            " from the surrounding skin; 0 disables"));
+
+  g->skingate = dt_bauhaus_slider_from_params(self, N_("skingate"));
+  dt_bauhaus_slider_set_format(g->skingate, "%");
+  gtk_widget_set_tooltip_text(g->skingate, _("restrict the smoothing to skin-like colors; "
+                                             "100 leaves non-skin areas untouched, 0 smooths "
+                                             "the whole frame"));
+
+  g->protect = dt_bauhaus_slider_from_params(self, N_("protect"));
+  dt_bauhaus_slider_set_format(g->protect, "%");
+  gtk_widget_set_tooltip_text(g->protect, _("restrict the smoothing to the detected face: "
+                                            "eyes, brows and lips stay untouched and everything "
+                                            "outside the face (hands, body, clothes, hair) is "
+                                            "left alone; images without a detected face fall "
+                                            "back to the skin-tone gate"));
+
+  g->edge = dt_bauhaus_slider_from_params(self, N_("edge"));
+  dt_bauhaus_slider_set_format(g->edge, "%");
+  gtk_widget_set_tooltip_text(g->edge, _("how strongly edges (lashes, brows, strands) stop the "
+                                         "smoothing: the guided low band keeps them while "
+                                         "lower values smooth across them"));
+
+  g->texture = dt_bauhaus_slider_from_params(self, N_("texture"));
+  dt_bauhaus_slider_set_format(g->texture, "%");
+  gtk_widget_set_tooltip_text(g->texture, _("add part of the skin-gated high band back on top of "
+                                            "the smoothing so strongly smoothed skin keeps its "
+                                            "pore grain; 0 keeps the plain separation mix"));
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-tabs on; indent-mode cstyle;
+// clang-format on

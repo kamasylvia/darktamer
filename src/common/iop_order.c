@@ -165,6 +165,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {58.0f }, "colorout", 0},
   { {59.0f }, "channelmixer", 0},
   { {60.0f }, "soften", 0},
+  { {60.5f }, "skinsmooth", 0},
   { {61.0f }, "vignette", 0},
   { {62.0f }, "splittoning", 0},
   { {63.0f }, "velvia", 0},
@@ -287,7 +288,8 @@ const dt_iop_order_entry_t v30_order[] = {
   { {63.0f }, "lowlight", 0},        // creative module
   { {64.0f }, "monochrome", 0},      // creative module
   { {65.0f }, "grain", 0},           // creative module
-  { {66.0f }, "soften", 0},          // creative module
+  { {66.0f }, "soften", 0},
+  { {66.5f }, "skinsmooth", 0},      // creative module
   { {67.0f }, "splittoning", 0},     // creative module
   { {68.0f }, "vignette", 0},        // creative module
   { {69.0f }, "colorreconstruct", 0},// try to salvage blown areas before ICC intents in LittleCMS2 do things with them.
@@ -410,7 +412,8 @@ const dt_iop_order_entry_t v50_order[] = {
   { {63.0f }, "lowlight", 0},        // creative module
   { {64.0f }, "monochrome", 0},      // creative module
   { {65.0f }, "grain", 0},           // creative module
-  { {66.0f }, "soften", 0},          // creative module
+  { {66.0f }, "soften", 0},
+  { {66.5f }, "skinsmooth", 0},      // creative module
   { {67.0f }, "splittoning", 0},     // creative module
   { {68.0f }, "vignette", 0},        // creative module
   { {69.0f }, "colorreconstruct", 0},// try to salvage blown areas before ICC intents in LittleCMS2 do things with them.

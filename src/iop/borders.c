@@ -630,7 +630,8 @@ typedef struct _framing_film_geom_t
 } _framing_film_geom_t;
 
 // brightness tiers for the adaptive dim overlay (0-255 encoded scale);
-// below thresholds map to the gray level used as the overlay color
+// below thresholds map to the gray level used as the overlay color. Used
+// by both the CPU probe and the OpenCL leg's host-side tier selection.
 static const float _framing_tiers[][2] =
 {
   { 15.0f, 180.0f },
@@ -639,6 +640,61 @@ static const float _framing_tiers[][2] =
   { INFINITY, 0.0f },
 };
 
+#ifdef HAVE_MATH_CORE
+// rust math core (rust/math-core/crates/math-framing): the framing CPU
+// math lives there, mirroring _framing_layout_t/_framing_film_geom_t above
+// field for field; the symbols come from the math-core staticlibs linked
+// into lib_darktable and are declared here without a header, as in
+// skinsmooth.c
+float dt_math_framing_srgb_decode(float c);
+float dt_math_framing_srgb_encode(float c);
+float dt_math_framing_rect_coverage(float px, float py, float cx, float cy,
+                                    float hx, float hy, float radius);
+void dt_math_framing_pass1_canvas(int img_w, int img_h, int aspect_w, int aspect_h,
+                                  int landscape_output, float main_image_width_rate,
+                                  int *pw, int *ph);
+void dt_math_framing_layout(int img_w, int img_h, int aspect_w, int aspect_h,
+                            int landscape_output, float main_image_width_rate,
+                            float mini_top_bottom_margin, float shadow,
+                            float text_bottom_offset, float corner_radius,
+                            const int *rows_w, const int *rows_h, int n_rows,
+                            void *out);
+void dt_math_framing_film_geom(void *out, int img_w, int img_h, float film_band);
+void dt_math_framing_proxy_dims(int w, int h, int *pw, int *ph);
+int dt_math_framing_probe_tone(const float *acc, float count, float *overlay);
+void dt_math_framing_stack_text_rows(int canvas_w, int canvas_h, double bottom_offset_px,
+                                     const int *rows_w, const int *rows_h, int n_rows,
+                                     int *row_left, int *row_top);
+void dt_math_framing_sample_proxy(const float *plane, int pw, int ph,
+                                  float u, float v, float *out);
+// the ABI structs must not drift apart; sizes fail loudly at build time
+// (film geom: 7 ints padded to 8, then two double[3] color triples)
+_Static_assert(sizeof(_framing_layout_t) == 48, "rust math core layout ABI");
+_Static_assert(sizeof(_framing_film_geom_t) == 80, "rust math core film geom ABI");
+#endif
+
+#ifdef HAVE_MATH_CORE
+// the srgb/sdf helpers live in the rust crate; these thin wrappers keep
+// the C call sites (including the OpenCL leg's host-side tier selection)
+// unchanged
+static inline float _framing_srgb_decode(const float c)
+{
+  return dt_math_framing_srgb_decode(c);
+}
+
+static inline float _framing_srgb_encode(const float c)
+{
+  return dt_math_framing_srgb_encode(c);
+}
+
+static inline float _framing_rect_coverage(const float px, const float py,
+                                         const float cx, const float cy,
+                                         const float hx, const float hy,
+                                         const float radius)
+{
+  return dt_math_framing_rect_coverage(px, py, cx, cy, hx, hy, radius);
+}
+#else
 // sRGB EOTF (IEC 61966-2-1), the probe/tier mapping lives in the encoded
 // domain and comes back as a linear overlay color
 static inline float _framing_srgb_decode(const float c)
@@ -676,6 +732,7 @@ static inline float _framing_rect_coverage(const float px, const float py,
   const float t = CLAMP((sd + 0.5f), 0.0f, 1.0f);
   return 1.0f - t * t * (3.0f - 2.0f * t); // smoothstep(-0.5, 0.5, sd)
 }
+#endif
 
 // the enabled-neutral seed: rate 100, no margins, no aspect/landscape, no
 // radius/shadow -- the canvas coincides with the picture. The identity is
@@ -698,6 +755,11 @@ static gboolean _framing_is_identity(const dt_iop_borders_data_t *d)
 static void _framing_pass1_canvas(const int img_w, const int img_h,
                                 const dt_iop_borders_data_t *d, int *pw, int *ph)
 {
+#ifdef HAVE_MATH_CORE
+  dt_math_framing_pass1_canvas(img_w, img_h, d->aspect_w, d->aspect_h,
+                               d->landscape_output ? 1 : 0,
+                               d->main_image_width_rate, pw, ph);
+#else
   const double w = img_w, h = img_h;
   double reset_w = w, reset_h = h;
   if(d->aspect_w > 0 && d->aspect_h > 0)
@@ -725,6 +787,7 @@ static void _framing_pass1_canvas(const int img_w, const int img_h,
   }
   *pw = (int)bg_w;
   *ph = (int)bg_h;
+#endif
 }
 
 // yiyin-style layout. rows_w/rows_h = the measured text-row dims in canvas
@@ -738,6 +801,14 @@ static void _framing_layout(_framing_layout_t *L,
                           const int *const rows_w, const int *const rows_h,
                           const int n_rows)
 {
+#ifdef HAVE_MATH_CORE
+  dt_math_framing_layout(img_w, img_h, d->aspect_w, d->aspect_h,
+                         d->landscape_output ? 1 : 0,
+                         d->main_image_width_rate,
+                         d->mini_top_bottom_margin, d->shadow,
+                         d->text_bottom_offset, d->corner_radius,
+                         rows_w, rows_h, n_rows, L);
+#else
   const double w = img_w, h = img_h;
   int max_row_w = 0;
   for(int r = 0; r < n_rows; r++)
@@ -830,6 +901,7 @@ static void _framing_layout(_framing_layout_t *L,
   L->content_h = (int)content_h;
   L->content_top = (int)content_top;
   L->text_bottom = text_bottom_px;
+#endif
 }
 
 // the film strip geometry: picture 1:1 between two black bands with a
@@ -837,6 +909,9 @@ static void _framing_layout(_framing_layout_t *L,
 static void _framing_film_geom(_framing_film_geom_t *G, const int img_w, const int img_h,
                              const dt_iop_borders_data_t *d)
 {
+#ifdef HAVE_MATH_CORE
+  dt_math_framing_film_geom(G, img_w, img_h, d->film_band);
+#else
   G->band = MAX(1, (int)round((double)img_h * (d->film_band / 100.0)));
   G->hole_h = MAX(1, (int)round(G->band * 0.40));
   G->hole_w = MAX(1, (int)round(G->hole_h * 1.35));
@@ -851,6 +926,7 @@ static void _framing_film_geom(_framing_film_geom_t *G, const int img_w, const i
   // near-black band (#141412) and the light-box shine through the holes
   G->black[0] = G->black[1] = G->black[2] = _framing_srgb_decode(0.078f);
   G->hole[0] = G->hole[1] = G->hole[2] = 0.85;
+#endif
 }
 
 // ── picture info rows + film edge marking (pango text legs) ──────────────
@@ -1259,6 +1335,16 @@ static void _framing_stack_text_rows(const _framing_text_row_t *rows, const int 
                                    const double bottom_offset_px,
                                    int *const row_left, int *const row_top)
 {
+#ifdef HAVE_MATH_CORE
+  int dims_w[FRAMING_MAX_ROWS], dims_h[FRAMING_MAX_ROWS];
+  for(int r = 0; r < n_rows; r++)
+  {
+    dims_w[r] = rows[r].w;
+    dims_h[r] = rows[r].h;
+  }
+  dt_math_framing_stack_text_rows(canvas_w, canvas_h, bottom_offset_px,
+                                  dims_w, dims_h, n_rows, row_left, row_top);
+#else
   int prev_top = 0;
   for(int index = 0; index < n_rows; index++)
   {
@@ -1273,6 +1359,7 @@ static void _framing_stack_text_rows(const _framing_text_row_t *rows, const int 
     row_top[r] = top;
     prev_top = top;
   }
+#endif
 }
 
 // blend the rendered rows onto the plane (in-place, linear white by the
@@ -1380,6 +1467,9 @@ static void _framing_process_film(const float *const in, float *const out,
 
 static void _framing_proxy_dims(const int w, const int h, int *pw, int *ph)
 {
+#ifdef HAVE_MATH_CORE
+  dt_math_framing_proxy_dims(w, h, pw, ph);
+#else
   const int long_edge = MIN(FRAMING_PROXY_LONG_EDGE, MAX(w, h));
   if(MAX(w, h) <= long_edge)
   {
@@ -1392,6 +1482,7 @@ static void _framing_proxy_dims(const int w, const int h, int *pw, int *ph)
     *pw = MAX(1, (int)round(w * scale));
     *ph = MAX(1, (int)round(h * scale));
   }
+#endif
 }
 
 static void _framing_box_downsample(const float *const in, const int sw, const int sh,
@@ -1473,6 +1564,12 @@ static void _framing_probe_overlay(const float *const proxy, const int pw, const
     }
   }
   const float count = (float)(dw * dh);
+
+#ifdef HAVE_MATH_CORE
+  // mean (linear) -> encoded brightness -> tier -> linear overlay color,
+  // all inside the rust crate; 0 leaves the zeroed overlay untouched
+  *has_overlay = dt_math_framing_probe_tone(acc, count, overlay);
+#else
   const float mean[3] = { acc[0] / count, acc[1] / count, acc[2] / count };
 
   // mean (linear) -> encoded 0-255 scale -> brightness tier -> the gray
@@ -1501,12 +1598,16 @@ static void _framing_probe_overlay(const float *const proxy, const int pw, const
   overlay[2] = g;
   overlay[3] = 0.2f;
   *has_overlay = 1;
+#endif
 }
 
 // bilinear clamp-to-edge sample of the proxy at normalized canvas coords
 static void _framing_sample_proxy(const float *const proxy, const int pw, const int ph,
                                 const float u, const float v, float *const out)
 {
+#ifdef HAVE_MATH_CORE
+  dt_math_framing_sample_proxy(proxy, pw, ph, u, v, out);
+#else
   const float fx = CLAMP(u * pw - 0.5f, 0.0f, (float)(pw - 1));
   const float fy = CLAMP(v * ph - 0.5f, 0.0f, (float)(ph - 1));
   const int x0 = (int)fx, y0 = (int)fy;
@@ -1522,6 +1623,7 @@ static void _framing_sample_proxy(const float *const proxy, const int pw, const 
     const float bot = p01[c] * (1.0f - dx) + p11[c] * dx;
     out[c] = top * (1.0f - dy) + bot * dy;
   }
+#endif
 }
 
 // the shadow plane: the rounded-rect SDF alpha stamped on a sub-plane that
@@ -1776,7 +1878,9 @@ static void _framing_render_blur(dt_iop_module_t *self,
     _framing_composite_text_rows(out, cw, ch, rows, n_rows, row_left, row_top, white,
                                d->text_opacity / 100.0f);
   }
-  for(int r = 0; r < 2; r++) _framing_free_text_row(&rows[r]);
+  // free ALL rows: the array is FRAMING_MAX_ROWS tall and the third
+  // text row leaked whenever the plan filled all three slots
+  for(int r = 0; r < FRAMING_MAX_ROWS; r++) _framing_free_text_row(&rows[r]);
 
   if(proxy) dt_free_align(proxy);
   if(shadow) dt_free_align(shadow);
@@ -2227,7 +2331,9 @@ static cl_int _framing_render_blur_cl(dt_iop_module_t *self,
       dt_free_align(tex);
     }
   }
-  for(int r = 0; r < 2; r++) _framing_free_text_row(&rows[r]);
+  // free ALL rows: the array is FRAMING_MAX_ROWS tall and the third
+  // text row leaked whenever the plan filled all three slots
+  for(int r = 0; r < FRAMING_MAX_ROWS; r++) _framing_free_text_row(&rows[r]);
 
 finish:
   if(dev_proxy) dt_opencl_release_mem_object(dev_proxy);

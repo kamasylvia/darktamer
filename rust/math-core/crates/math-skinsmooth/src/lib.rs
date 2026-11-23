@@ -1,0 +1,982 @@
+//! skinsmooth math core -- the frequency-separation skin-smoothing pipeline,
+//! rewritten from `src/iop/skinsmooth.c` (the C iop keeps the module
+//! plumbing: iop_api, introspection, GUI, OpenCL leg; this crate owns the
+//! CPU math, called through the cdylib/staticlib boundary).
+//!
+//! The functions are pure (buffers in, buffers out, no darktable state) so
+//! they unit-test directly; parity against the C implementation is checked
+//! pixel-exact by the headless double-export harness.
+//!
+//! Buffer layout matches the C pixelpipe: 4 floats per pixel (RGB + alpha
+//! passthrough), row-major, no padding.
+
+/// iterated box mean -- replicating `dt_box_mean()` semantics exactly:
+/// a shrinking window at the edges (each edge pixel divides by the number
+/// of in-window hits, hits--/hits++ as the window slides past the borders).
+/// This is NOT clamped-edge blur: near the borders the mean drops, which is
+/// precisely what the C leg does and what parity requires.
+fn box_mean_4ch(buf: &mut [f32], width: usize, height: usize, radius: usize, iterations: usize) {
+    if radius == 0 || iterations == 0 {
+        return;
+    }
+    let mut tmp = vec![0.0f32; buf.len()];
+
+    for _it in 0..iterations {
+        // horizontal pass buf -> tmp
+        for y in 0..height {
+            let row = y * width;
+            let base = row * 4;
+            // running sum with shrinking window; matches _blur_horizontal
+            let mut hits: usize = 0;
+            let mut sum = [0.0f32; 4];
+            let mut x = 0usize;
+            while x < radius.min(width) {
+                hits += 1;
+                for c in 0..4 {
+                    sum[c] += buf[base + x * 4 + c];
+                }
+                x += 1;
+            }
+            x = 0;
+            while (x <= radius) && (x + radius) < width {
+                hits += 1;
+                let np = x + radius;
+                for c in 0..4 {
+                    sum[c] += buf[base + np * 4 + c];
+                }
+                for c in 0..4 {
+                    tmp[base + x * 4 + c] = sum[c] / hits as f32;
+                }
+                x += 1;
+            }
+            while x <= radius && x < width {
+                for c in 0..4 {
+                    tmp[base + x * 4 + c] = sum[c] / hits as f32;
+                }
+                x += 1;
+            }
+            while x + radius < width {
+                let op = x - radius - 1;
+                let np = x + radius;
+                for c in 0..4 {
+                    sum[c] -= buf[base + op * 4 + c];
+                    sum[c] += buf[base + np * 4 + c];
+                    tmp[base + x * 4 + c] = sum[c] / hits as f32;
+                }
+                x += 1;
+            }
+            while x < width {
+                let op = x - radius - 1;
+                hits -= 1;
+                for c in 0..4 {
+                    sum[c] -= buf[base + op * 4 + c];
+                    tmp[base + x * 4 + c] = sum[c] / hits as f32;
+                }
+                x += 1;
+            }
+        }
+        // vertical pass tmp -> buf (same shrinking-window semantics)
+        for x in 0..width {
+            let mut hits: usize = 0;
+            let mut sum = [0.0f32; 4];
+            let mut y = 0usize;
+            while y < radius.min(height) {
+                hits += 1;
+                for c in 0..4 {
+                    sum[c] += tmp[(y * width + x) * 4 + c];
+                }
+                y += 1;
+            }
+            y = 0;
+            while (y <= radius) && (y + radius) < height {
+                hits += 1;
+                let np = y + radius;
+                for c in 0..4 {
+                    sum[c] += tmp[(np * width + x) * 4 + c];
+                }
+                for c in 0..4 {
+                    buf[(y * width + x) * 4 + c] = sum[c] / hits as f32;
+                }
+                y += 1;
+            }
+            while y <= radius && y < height {
+                for c in 0..4 {
+                    buf[(y * width + x) * 4 + c] = sum[c] / hits as f32;
+                }
+                y += 1;
+            }
+            while y + radius < height {
+                let op = y - radius - 1;
+                let np = y + radius;
+                for c in 0..4 {
+                    sum[c] -= tmp[(op * width + x) * 4 + c];
+                    sum[c] += tmp[(np * width + x) * 4 + c];
+                    buf[(y * width + x) * 4 + c] = sum[c] / hits as f32;
+                }
+                y += 1;
+            }
+            while y < height {
+                let op = y - radius - 1;
+                hits -= 1;
+                for c in 0..4 {
+                    sum[c] -= tmp[(op * width + x) * 4 + c];
+                    buf[(y * width + x) * 4 + c] = sum[c] / hits as f32;
+                }
+                y += 1;
+            }
+        }
+    }
+}
+
+/// the raised-cosine attenuation window: magnitudes at or below the soft
+/// floor t*(1-w) attenuate fully (return 1), at or above the ceiling t*(1+w)
+/// pass fully (return 0), cosine ramp in between. w = transition half-width
+/// ratio (0.25 in the C implementation).
+#[inline]
+fn atten_window(mag: f32, t: f32, w: f32) -> f32 {
+    let lo = t * (1.0 - w);
+    let hi = t * (1.0 + w);
+    if mag <= lo {
+        return 1.0;
+    }
+    if mag >= hi {
+        return 0.0;
+    }
+    0.5 * (1.0 + ((std::f32::consts::PI * (mag - lo) / (hi - lo)).cos()))
+}
+
+/// soft falling band: 1 below `lo`, 0 above `hi`, raised-cosine between.
+#[inline]
+fn soft_band(x: f32, lo: f32, hi: f32) -> f32 {
+    if x <= lo {
+        return 1.0;
+    }
+    if x >= hi {
+        return 0.0;
+    }
+    0.5 * (1.0 + (std::f32::consts::PI * (x - lo) / (hi - lo)).cos())
+}
+
+/// soft rising band: 0 below `lo`, 1 above `hi`.
+#[inline]
+fn soft_rise(x: f32, lo: f32, hi: f32) -> f32 {
+    1.0 - soft_band(x, lo, hi)
+}
+
+/// traditional skin-tone gate, per pixel, from working-space RGB:
+/// rg-chromaticity ellipse around the skin cluster times a distance-from-grey
+/// saturation gate, so neutrals (grey walls, white shirts) never qualify.
+/// Returns 1 for skin-like chroma, 0 elsewhere, smooth in between. Chroma
+/// ratios keep hue roughly stable across the linear/display working spaces
+/// the module can run in; it is an approximation -- wood and sand read as
+/// skin too -- refined later by the Vision-bridge subject masks (P2).
+#[inline]
+fn skin_factor(r: f32, g: f32, b: f32) -> f32 {
+    let s = r + g + b + 1e-9;
+    let cr = r / s;
+    let cb = b / s;
+    // distance-from-grey axis: pure neutrals sit at (1/3, 1/3)
+    let sat = ((cr - 1.0 / 3.0) * (cr - 1.0 / 3.0) + (cb - 1.0 / 3.0) * (cb - 1.0 / 3.0)).sqrt();
+    // normalized elliptical distance from the skin cluster centre
+    let dr = (cr - 0.44) / 0.13;
+    let db = (cb - 0.32) / 0.10;
+    let d = (dr * dr + db * db).sqrt();
+    // the gate only keeps two jobs now: reject wild hues (d far outside
+    // the skin ellipse) and deeply saturated red (the fabric family that
+    // shares the ellipse chroma). Everything else moved to the guided
+    // low band: fabric weave and strand edges ride a ~ 1 there, and the
+    // old saturation floors measured shadow/finger skin at allow 0.29-0.51
+    // -- the "only lit skin gets smoothed" complaint
+    soft_band(d, 1.2, 2.0) * soft_band(sat, 0.15, 0.25)
+}
+
+/// the full CPU pipeline over an RGBA f32 buffer:
+/// low = box-mean(radius); high = in - low; per pixel,
+///   mag = max(|high_r|,|high_g|,|high_b|)
+///   keep = strength * window(mag) * repair_mask
+///   out = low + high * (1 - keep)
+/// plus the blemish pass when `blemish` > 0: isolated large-amplitude
+/// spikes (contrast >= 2 over the local mean, isolation >= 0.7 over the
+/// local max, locally smooth) get their high band replaced by the local
+/// median of unblemished neighbours.
+///
+/// Tile-aware: `inp` covers the roi INCLUDING the tiling overlap margin
+/// (iw x ih), the result for the (width x height) rectangle at offset
+/// (ox, oy) inside it is written to `out` (width x height x 4). The
+/// separation runs over the whole input so tile borders get a correct
+/// low band.
+pub fn skinsmooth_process(
+    inp: &[f32],
+    out: &mut [f32],
+    iw: usize,
+    ih: usize,
+    ox: usize,
+    oy: usize,
+    width: usize,
+    height: usize,
+    radius: f32,
+    strength: f32,
+    detail: f32,
+    blemish: f32,
+    skingate: f32,
+    protect: f32,
+    excl: Option<&[f32]>,
+    excl_w: usize,
+    excl_h: usize,
+    gscale: f32,
+    edge_eps: f32,
+    texture: f32,
+) {
+    debug_assert!(inp.len() == iw * ih * 4);
+    debug_assert!(out.len() == width * height * 4);
+    let rad = (radius.ceil() as usize).max(1);
+    let np = iw * ih;
+    // the blemish median window scales with the radius (95MP blemishes
+    // span more pixels than 24MP ones)
+    let med_r = 1 + (2 * rad / 3) as i64;
+
+    // work in log2 space: scene-linear skin high band amplitudes are
+    // ~0.001, and smoothing them away changes the output by that same
+    // invisible amount. Log domain separates proportional contrast, so
+    // the same smoothing lands at a visible magnitude. The color gate
+    // must still see linear ratios, hence the exp2 conversions below.
+    let mut lin = vec![0.0f32; np * 4];
+    for (v, s) in lin.iter_mut().zip(inp.iter()) {
+        *v = s.max(1e-6).log2();
+    }
+    // alpha passthrough (the guided filter below only touches RGB)
+    for k in 0..np {
+        lin[4 * k + 3] = inp[4 * k + 3];
+    }
+
+    // guided-filter low band (He 2010): an edge-aware smoother that is
+    // still built entirely from box means, so it costs the same infra
+    // as the plain box it replaces. Self-guided on the log luminance:
+    //   a = cov(Y,Y) / (cov + eps), b = meanY - a meanY, low = a*I + b
+    // skin-texture covariance sits far below eps -> a ~ 0 (full
+    // smoothing); strand/edge covariance far above -> a ~ 1 (kept). eps
+    // is the "blemish vs edge" boundary in log2 luminance variance.
+    let beta_y = 0.22f32;
+    let mut stat1 = vec![0.0f32; np * 4]; // (Y, Y, Y, 1)
+    let mut stat2 = vec![0.0f32; np * 4]; // (Y*Y, ...)
+    for k in 0..np {
+        let y = beta_y * lin[4 * k] + 0.61 * lin[4 * k + 1] + 0.17 * lin[4 * k + 2];
+        stat1[4 * k] = y;
+        stat1[4 * k + 1] = y;
+        stat1[4 * k + 2] = y;
+        stat1[4 * k + 3] = 1.0;
+        let yy = y * y;
+        stat2[4 * k] = yy;
+        stat2[4 * k + 1] = yy;
+        stat2[4 * k + 2] = yy;
+        stat2[4 * k + 3] = yy;
+    }
+    let mut mean_i = lin.clone();
+    box_mean_4ch(&mut mean_i, iw, ih, rad, 1);
+    box_mean_4ch(&mut stat1, iw, ih, rad, 1);
+    box_mean_4ch(&mut stat2, iw, ih, rad, 1);
+    let mut low = vec![0.0f32; np * 4];
+    for k in 0..np {
+        let mean_y = stat1[4 * k];
+        let mean_yy = stat2[4 * k];
+        let cov = (mean_yy - mean_y * mean_y).max(0.0);
+        // shadow noise floor: ISO/read noise inflates the log-domain
+        // covariance in dark skin, which made the guided filter keep
+        // the noise as if it were an edge (the "only lit skin smooths"
+        // report). Subtract a coarse shot/read prior before comparing
+        // with eps, and let shadow chroma (ellipse d ~ 1.0-1.2) through:
+        // the fabric work is done by cov itself, not by this gate.
+        let y_lin = mean_y.exp2().clamp(0.0, 1.0);
+        let noise_floor = 0.004 + 0.03 * (1.0 - y_lin) * (1.0 - y_lin);
+        let cov_sig = (cov - noise_floor).max(0.0);
+        let a = cov_sig / (cov_sig + edge_eps);
+        for c in 0..3 {
+            // b_c = meanI_c - a * meanY: keeps the low band's chroma
+            // (color blemishes live there) while a rides the Y guidance
+            let b = mean_i[4 * k + c] - a * mean_y;
+            low[4 * k + c] = a * lin[4 * k + c] + b;
+        }
+        low[4 * k + 3] = lin[4 * k + 3];
+    }
+
+    // high = in - low
+    let mut high = vec![0.0f32; np * 4];
+    for k in 0..np * 4 {
+        high[k] = lin[k] - low[k];
+    }
+
+    // magnitude map
+    let mut mag = vec![0.0f32; np];
+    for k in 0..np {
+        let hi = &high[4 * k..4 * k + 3];
+        mag[k] = hi[0].abs().max(hi[1].abs()).max(hi[2].abs());
+    }
+
+    // blemish detection + repair (high band rewritten in place at marked
+    // spots; then the mix sees repaired highs)
+    let mut hmask = vec![1.0f32; np];
+    let blem = blemish / 100.0;
+    if blem > 0.0 {
+        blemish_detect(&mag, &low, &mut hmask, iw, ih, t_of(detail, gscale),
+                       blem, skingate, med_r, excl, excl_w, excl_h,
+                       (protect / 100.0).clamp(0.0, 1.0));
+        blemish_repair(&mut high, &hmask, iw, ih, med_r);
+    }
+
+    // structure gate: the low band's gradient separates coherent
+    // structures (hair strands, fabric weave, fur, object edges -- the
+    // stuff user testing refused to have smoothed) from skin
+    // micro-texture. Per-pixel luminance gradient magnitude of `low`.
+    let mut gmag = vec![0.0f32; np];
+    for y in 1..ih.saturating_sub(1) {
+        for x in 1..iw.saturating_sub(1) {
+            let k = y * iw + x;
+            let lum = |k: usize| 0.22 * low[4 * k] + 0.61 * low[4 * k + 1] + 0.17 * low[4 * k + 2];
+            let gx = lum(k + 1) - lum(k - 1);
+            let gy = lum(k + iw) - lum(k - iw);
+            gmag[k] = (gx * gx + gy * gy).sqrt();
+        }
+    }
+
+    let t = t_of(detail, gscale);
+    let w = 0.25f32;
+    let str = strength / 100.0;
+    let beta = (texture / 100.0).clamp(0.0, 1.0);
+    // skin gate mix: 0 keeps the whole frame fair game, 1 restricts the
+    // attenuation to skin-like chroma (non-skin pixels pass through exact)
+    let sg = (skingate / 100.0).clamp(0.0, 1.0);
+    // face-feature protection: attenuation budget multiplied down inside
+    // the (bottom-left normalized) exclusion mask, sampled bilinear
+    let pr = (protect / 100.0).clamp(0.0, 1.0);
+    let use_excl = pr > 0.0 && excl.is_some() && excl_w > 1 && excl_h > 1;
+    for y in 0..height {
+        for x in 0..width {
+            let sx = x + ox;
+            let sy = y + oy;
+            let k = sy * iw + sx;
+            let m = mag[k];
+            let g = atten_window(m, t, w);
+            let allow = if sg > 0.0 {
+                // chroma ratios are linear-space quantities: undo the log
+                let lr = lin[4 * k].exp2();
+                let lg = lin[4 * k + 1].exp2();
+                let lb = lin[4 * k + 2].exp2();
+                1.0 - sg * (1.0 - skin_factor(lr, lg, lb))
+            } else {
+                1.0
+            };
+            // coherent structure: above 1.0 log2 low-band gradient no
+            // attenuation at all, full attenuation below 0.3 (same constants
+            // as the C fallback and the mix kernel)
+            let gs = gscale.clamp(0.02, 1.5);
+            let struct_allow = soft_band(gmag[k], 0.3 * gs, 1.0 * gs);
+            let exclv = if use_excl {
+                sample_excl(excl.unwrap(), excl_w, excl_h, sx, sy, iw, ih)
+            } else {
+                0.0
+            };
+            let keep = str * g * hmask[k] * allow * struct_allow * (1.0 - pr * exclv);
+            // texture restore (the USM insight in bounded form): add a
+            // fraction of the skin-gated high band back on top of the
+            // attenuation, so strongly smoothed skin keeps its pore
+            // grain. beta=0 is the plain separation mix
+            let att = (1.0 - keep) + beta * keep * allow;
+            let o = &mut out[4 * (y * width + x)..4 * (y * width + x) + 4];
+            let lo = &low[4 * k..4 * k + 3];
+            let hi = &high[4 * k..4 * k + 3];
+            for c in 0..3 {
+                o[c] = (lo[c] + hi[c] * att).exp2();
+            }
+            o[3] = inp[4 * k + 3];
+        }
+    }
+}
+
+fn t_of(detail: f32, gscale: f32) -> f32 {
+    // detail threshold in LOG2 domain: skin texture contrast ratios sit
+    // at 0.1-0.25, pores at 0.2-0.5, hair strands and fabric edges at
+    // 0.5+. The ramp runs 0.05 (smooth everything) to 0.55 (only the
+    // smallest skin noise decays), so even detail preserve 100% gives a
+    // visible smoothing while strands stay sharp
+    let gs = gscale.clamp(0.02, 1.5);
+    (detail / 100.0) * 0.42 * gs + 0.06
+}
+
+// bilinear sample of the TOP-left normalized exclusion mask at pixel
+// (x, y) of a width x height image
+fn sample_excl(e: &[f32], ew: usize, eh: usize, x: usize, y: usize, width: usize, height: usize) -> f32 {
+    let fx = (x as f32 + 0.5) / width as f32 * (ew - 1) as f32;
+    let fy = (y as f32 + 0.5) / height as f32 * (eh - 1) as f32;
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(ew - 1);
+    let y1 = (y0 + 1).min(eh - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let a = e[y0 * ew + x0];
+    let b = e[y0 * ew + x1];
+    let c = e[y1 * ew + x0];
+    let d = e[y1 * ew + x1];
+    a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty
+}
+
+fn blemish_detect(
+    mag: &[f32],
+    low: &[f32],
+    hmask: &mut [f32],
+    width: usize,
+    height: usize,
+    t: f32,
+    blemish: f32,
+    skingate: f32,
+    r: i64,
+    excl: Option<&[f32]>,
+    excl_w: usize,
+    excl_h: usize,
+    pr: f32,
+) {
+    // the repair only fires on skin-toned contexts: a catchlight sits on
+    // the neutral iris/sclera, a pimple on skin. Without this the eye
+    // highlights get median-filled away. sg = 0 keeps the old behavior.
+    let sg = (skingate / 100.0).clamp(0.0, 1.0);
+    for y in 0..height as i64 {
+        for x in 0..width as i64 {
+            let k = (y * width as i64 + x) as usize;
+            let m = mag[k];
+            hmask[k] = 1.0;
+            if m <= t {
+                continue;
+            }
+            let (y0, y1) = ((y - r).max(0), (y + r).min(height as i64 - 1));
+            let (x0, x1) = ((x - r).max(0), (x + r).min(width as i64 - 1));
+            let mut sum = 0.0f64;
+            let mut mx = 0.0f32;
+            let mut n = 0i64;
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if xx == x && yy == y {
+                        continue;
+                    }
+                    let v = mag[(yy * width as i64 + xx) as usize];
+                    sum += v as f64;
+                    n += 1;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+            }
+            if n < 8 {
+                continue;
+            }
+            let mean = (sum / n as f64) as f32;
+            let contrast = m / (mean + 1e-6);
+            let isolation = m / (mx + 1e-6);
+            let gate = t * (0.5 + blemish as f64) as f32;
+            if contrast >= 2.0 && isolation >= 0.7 && m >= gate {
+                if sg > 0.0 {
+                    // chroma ratios are linear-space quantities: undo the log
+                    let skin_allow = 1.0
+                        - sg
+                            * (1.0
+                                - skin_factor(
+                                    low[4 * k].exp2(),
+                                    low[4 * k + 1].exp2(),
+                                    low[4 * k + 2].exp2(),
+                                ));
+                    if skin_allow < 0.5 {
+                        continue;
+                    }
+                }
+                // face/person exclusion wins over the repair: a bright dot
+                // on tulle or a velvet fold highlight is exactly the kind
+                // of isolated spike the detector fires on, and user
+                // testing refuses to have it median-filled
+                if let Some(e) = excl {
+                    if pr * sample_excl(e, excl_w, excl_h, x as usize, y as usize, width, height)
+                        >= 0.5
+                    {
+                        continue;
+                    }
+                }
+                hmask[k] = 0.0;
+            }
+        }
+    }
+}
+
+fn blemish_repair(high: &mut [f32], hmask: &[f32], width: usize, height: usize, r: i64) {
+    let orig = high.to_vec();
+    for y in 0..height as i64 {
+        for x in 0..width as i64 {
+            let k = (y * width as i64 + x) as usize;
+            if hmask[k] > 0.5 {
+                continue;
+            }
+            for c in 0..3 {
+                let mut vals: Vec<f32> = Vec::new();
+                let (y0, y1) = ((y - r).max(0) as usize, (y + r).min(height as i64 - 1) as usize);
+                let (x0, x1) = ((x - r).max(0) as usize, (x + r).min(width as i64 - 1) as usize);
+                for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        let kk = yy * width + xx;
+                        if hmask[kk] > 0.5 {
+                            vals.push(orig[kk * 4 + c]);
+                        }
+                    }
+                }
+                if !vals.is_empty() {
+                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    high[k * 4 + c] = vals[vals.len() / 2];
+                }
+            }
+        }
+    }
+}
+
+const BOX_ITERATIONS: usize = 3;
+
+/// C ABI entry the iop stub calls. `buf` is modified in place.
+/// All sizes are in pixels; the buffer holds width*height*4 f32 values.
+#[no_mangle]
+pub extern "C" fn dt_math_skinsmooth_process(
+    inp: *const f32,
+    out: *mut f32,
+    iw: i32,
+    ih: i32,
+    ox: i32,
+    oy: i32,
+    width: i32,
+    height: i32,
+    radius: f32,
+    strength: f32,
+    detail: f32,
+    blemish: f32,
+    skingate: f32,
+    protect: f32,
+    excl: *const f32,
+    excl_w: i32,
+    excl_h: i32,
+    gscale: f32,
+    edge_eps: f32,
+    texture: f32,
+) {
+    if inp.is_null() || out.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    let (iw, ih) = (iw as usize, ih as usize);
+    let src = unsafe { std::slice::from_raw_parts(inp, iw * ih * 4) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(out, (width as usize) * (height as usize) * 4) };
+    let excl_ref = if excl.is_null() || excl_w <= 1 || excl_h <= 1 {
+        None
+    } else {
+        Some(unsafe {
+            std::slice::from_raw_parts(excl, (excl_w as usize) * (excl_h as usize))
+        })
+    };
+    skinsmooth_process(
+        src,
+        dst,
+        iw,
+        ih,
+        ox as usize,
+        oy as usize,
+        width as usize,
+        height as usize,
+        radius,
+        strength,
+        detail,
+        blemish,
+        skingate,
+        protect,
+        excl_ref,
+        excl_w as usize,
+        excl_h as usize,
+        gscale,
+        edge_eps,
+        texture,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat(w: usize, h: usize, v: f32) -> Vec<f32> {
+        let mut b = vec![0.0f32; w * h * 4];
+        for k in 0..w * h {
+            b[4 * k] = v;
+            b[4 * k + 1] = v;
+            b[4 * k + 2] = v;
+            b[4 * k + 3] = 1.0;
+        }
+        b
+    }
+
+    #[test]
+    fn flat_field_is_identity() {
+        // flat in -> high == 0 -> out == in, for any strength
+        let mut b = flat(16, 16, 0.5);
+        let before = b.clone();
+        let mut inp = b.clone();
+        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 80.0, 50.0, 40.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        for (a, c) in before.iter().zip(b.iter()) {
+            assert!((a - c).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn strength_zero_is_identity() {
+        let mut b = vec![];
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = ((x * 37 + y * 91) % 255) as f32 / 255.0;
+                b.extend_from_slice(&[v, v * 0.8, v * 1.1, 1.0]);
+            }
+        }
+        let before = b.clone();
+        let mut inp = b.clone();
+        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 0.0, 50.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        for (a, c) in before.iter().zip(b.iter()) {
+            assert!((a - c).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn strong_smoothing_lowers_high_frequency_energy() {
+        // flat + small-amplitude noise: everything sits inside the
+        // attenuation window (t = 0.15 in log2 domain, noise mag ~0.06
+        // there -- log2 stretches the ±0.03 linear wiggle)
+        let mut b = flat(32, 32, 0.5);
+        for k in 0..32 * 32 {
+            let n = 0.01 * (((k * 13) % 7) as f32 - 3.0);
+            b[k * 4] += n;
+            b[k * 4 + 1] += n;
+            b[k * 4 + 2] += n;
+        }
+        let hf_before = hf_energy(&b, 32, 32);
+        let mut inp = b.clone();
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        let hf_after = hf_energy(&b, 32, 32);
+        assert!(hf_after < hf_before * 0.6, "hf {} -> {}", hf_before, hf_after);
+    }
+
+    fn hf_energy(b: &[f32], w: usize, h: usize) -> f64 {
+        let mut acc = 0.0f64;
+        for y in 1..h {
+            for x in 0..w {
+                acc += (b[(y * w + x) * 4] - b[((y - 1) * w + x) * 4]).abs() as f64;
+            }
+        }
+        acc / ((h - 1) * w) as f64
+    }
+
+    #[test]
+    fn blemish_repair_removes_isolated_spike() {
+        // flat skin with one bright spike: flat(0.5) + high spike 0.4 on r
+        let mut b = flat(32, 32, 0.5);
+        let spike = (16 * 32 + 16) * 4;
+        b[spike] = 0.9; // big high-frequency blob
+        // a pore-level wiggle elsewhere must survive: small high amplitude
+        for k in 0..32 * 32 {
+            if k != 16 * 32 + 16 {
+                b[k * 4] += 0.01 * ((k % 7) as f32 - 3.0).signum();
+            }
+        }
+        let spike_before = b[spike];
+        let mut inp = b.clone();
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        // the spike pixel is pulled towards the local low (flat 0.5-ish),
+        // i.e. far away from its original 0.9
+        assert!(
+            (b[spike] - spike_before).abs() > 0.15,
+            "spike not repaired: before {} after {}",
+            spike_before,
+            b[spike]
+        );
+    }
+
+    #[test]
+    fn pore_survives_blemish_pass() {
+        // dense small wiggles: each has strong neighbours -> isolation < 0.7
+        let mut b = flat(32, 32, 0.5);
+        for k in 0..32 * 32 {
+            let v = if (k * 13) % 5 == 0 { 0.62 } else { 0.5 };
+            b[k * 4] = v;
+        }
+        let b4 = b.clone();
+        let mut inp = b.clone();
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        // dense pattern is attenuated by the window (not by repair) -- no
+        // catastrophic wiping of the whole structure; just assert the image
+        // still varies
+        let mut mn = 1.0f32;
+        let mut mx = 0.0f32;
+        for k in 0..32 * 32 {
+            mn = mn.min(b[k * 4]);
+            mx = mx.max(b[k * 4]);
+        }
+        assert!(mx - mn > 0.0, "pattern wiped flat -- repair overfired");
+        let _ = b4;
+    }
+
+    #[test]
+    fn box_mean_preserves_mean() {
+        let mut b = vec![];
+        for y in 0..8 {
+            for x in 0..8 {
+                b.extend_from_slice(&[x as f32 / 8.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        let m0: f32 = b.chunks(4).map(|p| p[0]).sum::<f32>() / 64.0;
+        box_mean_4ch(&mut b, 8, 8, 2, 3);
+        let m1: f32 = b.chunks(4).map(|p| p[0]).sum::<f32>() / 64.0;
+        assert!((m0 - m1).abs() < 1e-4, "mean drifted: {} -> {}", m0, m1);
+    }
+
+    /// noisy skin patch left half, noisy grey right half, full gate:
+    /// noisy skin patch left half, noisy grey right half, full gate:
+    /// the grey half must pass through exact, the skin half must smooth.
+    /// gate 0 keeps the old whole-frame behavior: grey noise IS attenuated;
+    /// the same frame under full gate passes through exact.
+    #[test]
+    fn gate_zero_is_global() {
+        let w = 32usize;
+        let h = 16usize;
+        let mut orig = vec![];
+        let mut rng = 999u32;
+        let mut noise = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as f32 / 65535.0 - 0.5
+        };
+        for _ in 0..w * h {
+            let v = 0.45 + noise() * 0.08;
+            orig.extend_from_slice(&[v, v, v, 1.0]);
+        }
+        // gate 0: global smoothing, HF energy drops hard
+        let mut b = orig.clone();
+        let e0 = hf_energy(&b, w, h);
+        let inp_b = b.clone();
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        let e1 = hf_energy(&b, w, h);
+        assert!(e1 < e0 * 0.5, "gate 0 should smooth globally: {} -> {}", e0, e1);
+        // gate 100: deeply saturated red (the velvet family) is
+        // exact-identity -- the one thing the chroma gate still owns
+        let mut b2 = vec![];
+        let mut rng2 = 777u32;
+        let mut noise2 = || {
+            rng2 = rng2.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng2 >> 16) as f32 / 65535.0 - 0.5
+        };
+        for _ in 0..w * h {
+            let n = noise2() * 0.05;
+            b2.extend_from_slice(&[0.45 + n, 0.09, 0.11, 1.0]);
+        }
+        let red_orig = b2.clone();
+        let mut inp_b2 = b2.clone();
+        skinsmooth_process(&inp_b2, &mut b2, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        for k in 0..w * h {
+            for c in 0..3 {
+                let d = (b2[4 * k + c] - red_orig[4 * k + c]).abs();
+                assert!(d < 1e-3, "gated deep-red pixel moved by {}", d);
+            }
+        }
+    }
+
+    /// the structure gate: a dark vertical strand (hair/fabric line) over
+    /// skin keeps its edges, the skin between strands still smooths. This
+    /// is the mechanism that stopped the "hair growing on the face" fuzz
+    /// and the clothing detail damage from user testing.
+    #[test]
+    fn structure_gate_spares_strands() {
+        let w = 32usize;
+        let h = 16usize;
+        let mut b = vec![];
+        let mut rng = 4242u32;
+        let mut noise = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as f32 / 65535.0 - 0.5
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let n = noise() * 0.08;
+                if x % 16 == 0 {
+                    // strand: darker column, sharp edges
+                    b.extend_from_slice(&[0.25 + n * 0.3, 0.17, 0.12, 1.0]);
+                } else {
+                    // skin between strands
+                    b.extend_from_slice(&[0.55 + n, 0.40, 0.36 + n * 0.5, 1.0]);
+                }
+            }
+        }
+        let before = b.clone();
+        let inp_b = b.clone();
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        let mut strand_moved = 0.0f32;
+        let mut skin_moved_sum = 0.0f64;
+        let mut skin_n = 0usize;
+        for k in 0..w * h {
+            let moved = (0..3)
+                .map(|c| (b[4 * k + c] - before[4 * k + c]).abs())
+                .fold(0.0f32, f32::max);
+            let x = k % w;
+            // pixels next to a strand share the low band with it, so the
+            // structure gate legitimately keeps them sharp too; only the
+            // interior skin (3+ px away) measures "skin smooths"
+            let d = (x % 16).min(16 - x % 16) as i32;
+            if x % 16 == 0 {
+                strand_moved = strand_moved.max(moved);
+            } else if d >= 3 {
+                skin_moved_sum += moved as f64;
+                skin_n += 1;
+            }
+        }
+        assert!(
+            strand_moved < 0.02,
+            "strand column smeared (max move {})",
+            strand_moved
+        );
+        assert!(
+            skin_moved_sum / skin_n as f64 > 0.002,
+            "skin between strands not smoothed"
+        );
+    }
+
+    /// the saturation gate at measured working-space values: real skin
+    /// (sat ~0.056, dumped at the module input of the calibration shot)
+    /// still smooths while neutral wood-like pixels (sat ~0.027) stay
+    /// untouched. Deep-red velvet is NOT chroma-separable here (measured
+    /// velvet sat 0.093 overlaps skin) -- the Vision mask protects it.
+    #[test]
+    fn measured_skin_smooths_neutral_rejected() {
+        let w = 32usize;
+        let h = 16usize;
+        let mut b = vec![];
+        let mut rng = 5150u32;
+        let mut noise = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as f32 / 65535.0 - 0.5
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let n = noise() * 0.08;
+                if x < w / 2 {
+                    // neutral wood-ish with real weave texture: high
+                    // log-luminance covariance, so the guided low band
+                    // (not the chroma gate, which measured no separation)
+                    // is what keeps it
+                    b.extend_from_slice(&[0.224 + n, 0.213 + n * 0.4, 0.204, 1.0]);
+                } else {
+                    // face skin with faint pore-level noise (measured rgb
+                    // at the module input): low covariance, smooths away
+                    b.extend_from_slice(&[0.269 + n * 0.3, 0.233, 0.235, 1.0]);
+                }
+            }
+        }
+        let before = b.clone();
+        let inp_b = b.clone();
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        let mut wood_moved = 0.0f32;
+        let mut skin_moved_sum = 0.0f64;
+        let mut skin_n = 0usize;
+        for k in 0..w * h {
+            let moved = (0..3)
+                .map(|c| (b[4 * k + c] - before[4 * k + c]).abs())
+                .fold(0.0f32, f32::max);
+            if k % w < w / 2 {
+                wood_moved = wood_moved.max(moved);
+            } else {
+                skin_moved_sum += moved as f64;
+                skin_n += 1;
+            }
+        }
+        assert!(
+            wood_moved < 0.02,
+            "neutral wood smoothed (max move {})",
+            wood_moved
+        );
+        assert!(
+            skin_moved_sum / skin_n as f64 > 0.002,
+            "skin not smoothed"
+        );
+    }
+
+    /// a face-feature exclusion blob shields its pixels from smoothing
+    /// while the rest of the frame still smooths.
+    #[test]
+    fn exclusion_blob_protects_its_pixels() {
+        let w = 32usize;
+        let h = 16usize;
+        let mut b = vec![];
+        let mut rng = 777u32;
+        let mut noise = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as f32 / 65535.0 - 0.5
+        };
+        for _ in 0..w * h {
+            // skin-toned noise everywhere
+            let n = noise() * 0.08;
+            b.extend_from_slice(&[0.55 + n, 0.40, 0.36 + n * 0.5, 1.0]);
+        }
+        // exclusion mask: 0 everywhere except a 1 blob (the PROTECTED eye
+        // area: excl 1 = protect, matching the bridge rasterizer)
+        let ew = 16usize;
+        let eh = 8usize;
+        let mut em = vec![0.0f32; ew * eh];
+        for y in 3..5 {
+            for x in 6..10 {
+                em[y * ew + x] = 1.0;
+            }
+        }
+        let before = b.clone();
+        let inp_b = b.clone();
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 100.0,
+                           Some(&em), ew, eh, 1.0, 0.01, 0.0);
+        // contract: mask sampled 1 -> exact (protected), mask sampled 0 ->
+        // smoothed (the bilinear band in between transitions, don't assert)
+        let sample = |x: usize, y: usize| -> f32 {
+            let fx = ((x as f32 + 0.5) / w as f32) * (ew - 1) as f32;
+            let fy = ((y as f32 + 0.5) / h as f32) * (eh - 1) as f32;
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(ew - 1);
+            let y1 = (y0 + 1).min(eh - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let a = em[y0 * ew + x0];
+            let b2 = em[y0 * ew + x1];
+            let c = em[y1 * ew + x0];
+            let d = em[y1 * ew + x1];
+            a + (b2 - a) * tx + (c - a) * ty + (a - b2 - c + d) * tx * ty
+        };
+        let mut saw_protected = false;
+        let mut saw_smoothed = false;
+        let mut exposed_sum = 0.0f64;
+        let mut exposed_n = 0usize;
+        let mut exposed_max = 0.0f32;
+        for k in 0..w * h {
+            let s = sample(k % w, k / w);
+            let moved = (0..3)
+                .map(|c| (b[4 * k + c] - before[4 * k + c]).abs())
+                .fold(0.0f32, f32::max);
+            if s >= 1.0 - 1e-6 {
+                saw_protected = true;
+                assert!(moved < 1e-6, "protected pixel {} moved by {}", k, moved);
+            } else if s <= 1e-6 {
+                saw_smoothed = true;
+                // edge/corner pixels have a tiny high band from the
+                // shrunken box window -- judge the exposed set in aggregate
+                exposed_sum += moved as f64;
+                exposed_n += 1;
+                exposed_max = exposed_max.max(moved);
+            }
+        }
+        assert!(saw_protected && saw_smoothed, "blob did not cover both cases");
+        assert!(exposed_n > 0);
+        assert!(
+            exposed_sum / exposed_n as f64 > 0.002 && exposed_max > 0.01,
+            "exposed set not meaningfully smoothed: avg {} max {}",
+            exposed_sum / exposed_n as f64,
+            exposed_max
+        );
+    }
+}

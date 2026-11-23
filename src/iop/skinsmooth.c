@@ -998,7 +998,11 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // (hold any covariance as structure). the mapping used to run the
   // other way, which is why the slider only did anything at the very
   // top of its range and the default 50 already sat at the inert end.
-  d->edge_eps = 0.1f * powf(0.001f, p->edge / 100.0f);
+  // measured log2 covariance on a real photo: skin sits at 0.1-0.7,
+  // hair and fabric edges at 1-3. eps is on that scale, so edge 0 ->
+  // 1.0 (smooth through boundaries), default 50 -> 0.30 (a = 0.25-0.70
+  // over skin, 0.91 at a hard edge), edge 100 -> 0.08 (hold everything).
+  d->edge_eps = 1.0f * powf(0.08f, p->edge / 100.0f);
   d->texture = p->texture;
   d->spot = p->spot;
 

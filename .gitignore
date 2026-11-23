@@ -34,3 +34,8 @@ AGENTS.local.md
 
 # cache directories generated for Python tools
 __pycache__/
+
+# local working notes, review transcripts and agent plans -- the
+# development ledger lives in the fork's GitHub issues
+.work/
+.zcode/

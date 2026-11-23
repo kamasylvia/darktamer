@@ -407,3 +407,34 @@ this checkout, not the project's.
 It can change how you work -- the build and run commands above, for instance.
 It does not change what a PR may contain: the conventions in this file still
 govern that.
+
+## Project ledger and memory: GitHub issues (fork repo)
+
+This fork keeps its development memory, lessons, task backlog and design
+proposals in the **fork repo's issues** (`kamasylvia/darktamer`) — not in
+local notes, not in agent-private memory stores. The pinned
+**"Development ledger"** issue (#18) is the distilled index; the
+roadmap issues (#14-#17) carry their own scope and acceptance criteria;
+closed issues carry post-close lessons as comments on the owning issue.
+
+Rules for agents working on this checkout:
+
+- All issues are **English**, GitHub-flavored structure (Goal / Status /
+  Acceptance / References as applicable), one topic per issue.
+- When a shipped plan evolves, **edit the issue body** to match the
+  current design; superseded sketches get a status note, not silence.
+- Lessons learned during a round are posted **as comments on the owning
+  issue** (the issue whose scope produced them), distilled and measured —
+  not as raw logs.
+- Fixing a reported problem: reference the issue in the commit
+  (`Fixes #N` closes it automatically on push to master).
+- New work starts as an issue first (goal + sketch + acceptance), then
+  implementation. Agents are expected to **open/edit/fix/close/track
+  issues themselves** with `gh -R kamasylvia/darktamer` as part of the
+  development loop — no separate local TODO/LESSONS ledger.
+- Model/research long-form notes live in the local SiYuan vault
+  (photography section); issues link to them where relevant.
+
+The first beauty-pipeline iteration history was squashed into one
+summary commit (`ee12bf0658`); the pre-squash chain is on
+`backup/master-pre-squash-20261124` for archaeology.

@@ -56,6 +56,7 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out);
 // normalized-image coords) and must be free()d; 1 = protect. When Vision
 // is unavailable or the image has no faces, returns DT_VISION_UNSUPPORTED
 // and *mask is NULL.
-int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh);
+int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
+                                 float **boost, int32_t *bw, int32_t *bh);
 
 void dt_vision_result_free(dt_vision_result_t *r);

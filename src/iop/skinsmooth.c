@@ -109,6 +109,8 @@ typedef struct dt_iop_skinsmooth_data_t
   // per pipe node for this image
   float *excl;
   int32_t excl_w, excl_h;
+  float *boost;
+  int32_t boost_w, boost_h;
   int32_t excl_imgid;
 } dt_iop_skinsmooth_data_t;
 
@@ -306,6 +308,7 @@ static void _skin_mix(const float *const restrict in,
                       const float *const restrict excl,
                       const int excl_w,
                       const int excl_h,
+                      const float *const restrict boost,
                       const float gscale)
 {
   const float beta = texture / 100.0f;
@@ -349,8 +352,12 @@ static void _skin_mix(const float *const restrict in,
                                            ((float)sx + 0.5f) / iw,
                                            ((float)sy + 0.5f) / ih)
                              : 0.0f;
+    const float boostv = boost ? _excl_sample(boost, excl_w, excl_h,
+                                              ((float)sx + 0.5f) / iw,
+                                              ((float)sy + 0.5f) / ih)
+                               : 0.0f;
     const float keep = strength * g * hmask[k] * allow * struct_allow
-                       * (1.0f - protect * exclv);
+                       * (1.0f - protect * exclv) * (1.0f - 0.6f * boostv);
     // texture restore: skin-gated fraction of the attenuated band back
     const float att = (1.0f - keep) + beta * keep * allow;
     float *o = out + 4 * ko;
@@ -514,6 +521,7 @@ void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
                                 float radius, float strength, float detail,
                                 float blemish, float skingate, float protect,
                                 const float *excl, int excl_w, int excl_h,
+                                const float *boost,
                                 float gscale, float edge_eps, float texture);
 #endif
 
@@ -555,8 +563,12 @@ void process(dt_iop_module_t *self,
       free(d->excl);
       d->excl = NULL;
       d->excl_w = d->excl_h = 0;
+      free(d->boost);
+      d->boost = NULL;
+      d->boost_w = d->boost_h = 0;
       // unsupported/error -> NULL mask, remembered for this image
-      dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h);
+      dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h,
+                                   &d->boost, &d->boost_w, &d->boost_h);
       d->excl_imgid = imgid;
     }
     if(d->protect > 0.0f && d->excl)
@@ -572,7 +584,7 @@ void process(dt_iop_module_t *self,
   dt_math_skinsmooth_process(in, out, iw, ih, ox, oy, width, height,
                              d->radius * gscale, d->strength, d->detail,
                              d->blemish, d->skingate, d->protect, excl, ew, eh,
-                             gscale, d->edge_eps, d->texture);
+                             d->boost, gscale, d->edge_eps, d->texture);
 #else
   const size_t npixels = (size_t)iw * ih;
 
@@ -649,7 +661,7 @@ void process(dt_iop_module_t *self,
 
   _skin_mix(in, low, high, hmask, out, npixels, iw, ih, ox, oy, width, height,
             strength, t, w, d->skingate / 100.0f, d->protect / 100.0f,
-            d->texture, excl, ew, eh, gscale);
+            d->texture, excl, ew, eh, d->boost, gscale);
 
   free(hmask);
   free(chroma);
@@ -677,6 +689,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   cl_mem dev_chroma = NULL;
   cl_mem dev_m = NULL;
   cl_mem dev_excl = NULL;
+  cl_mem dev_boost = NULL;
 
   const int devid = piece->pipe->devid;
   // the input image covers the roi including the tiling overlap; the
@@ -724,7 +737,11 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
       free(d->excl);
       d->excl = NULL;
       d->excl_w = d->excl_h = 0;
-      dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h);
+      free(d->boost);
+      d->boost = NULL;
+      d->boost_w = d->boost_h = 0;
+      dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h,
+                                   &d->boost, &d->boost_w, &d->boost_h);
       d->excl_imgid = imgid;
     }
     if(d->excl)
@@ -742,6 +759,21 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
       // no device room for the exclusion mask: degrade to no protection
       excl = NULL;
       ew = eh = 0;
+    }
+  }
+  float *boost = NULL;
+  int32_t bw = 0, bh = 0;
+  if(d->boost && d->excl)
+  {
+    boost = d->boost;
+    bw = d->boost_w;
+    bh = d->boost_h;
+    dev_boost = dt_opencl_copy_host_to_device_constant(devid, (size_t)bw * bh * sizeof(float), boost);
+    if(dev_boost == NULL)
+    {
+      // no device room: degrade to no boost
+      boost = NULL;
+      bw = bh = 0;
     }
   }
 
@@ -837,7 +869,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   // the roi_out rectangle and samples the input at the offset inside it
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_mix,
     width, height,
-    CLARG(dev_in), CLARG(dev_low), CLARG(dev_high), CLARG(dev_chroma), CLARG(dev_excl), CLARG(dev_out),
+    CLARG(dev_in), CLARG(dev_low), CLARG(dev_high), CLARG(dev_chroma), CLARG(dev_excl), CLARG(dev_boost), CLARG(dev_out),
     CLARG(iw), CLARG(ih), CLARG(ox), CLARG(oy), CLARG(width), CLARG(height),
     CLARG(strength), CLARG(t), CLARG(w),
     CLARG(blemish), CLARG(skingate), CLARG(protect),
@@ -845,6 +877,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   if(err != CL_SUCCESS) goto error;
 
 error:
+  dt_opencl_release_mem_object(dev_boost);
   dt_opencl_release_mem_object(dev_excl);
   dt_opencl_release_mem_object(dev_m);
   dt_opencl_release_mem_object(dev_log2);
@@ -884,6 +917,7 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
 {
   dt_iop_skinsmooth_data_t *d = piece->data;
   free(d->excl);
+  free(d->boost);
   free(piece->data);
   piece->data = NULL;
 }

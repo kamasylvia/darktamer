@@ -223,6 +223,7 @@ pub fn skinsmooth_process(
     excl: Option<&[f32]>,
     excl_w: usize,
     excl_h: usize,
+    boost: Option<&[f32]>,
     gscale: f32,
     edge_eps: f32,
     texture: f32,
@@ -579,6 +580,7 @@ pub extern "C" fn dt_math_skinsmooth_process(
     excl: *const f32,
     excl_w: i32,
     excl_h: i32,
+    boost: *const f32,
     gscale: f32,
     edge_eps: f32,
     texture: f32,
@@ -594,6 +596,13 @@ pub extern "C" fn dt_math_skinsmooth_process(
     } else {
         Some(unsafe {
             std::slice::from_raw_parts(excl, (excl_w as usize) * (excl_h as usize))
+        })
+    };
+    let boost_ref = if boost.is_null() || excl_w <= 1 || excl_h <= 1 {
+        None
+    } else {
+        Some(unsafe {
+            std::slice::from_raw_parts(boost, (excl_w as usize) * (excl_h as usize))
         })
     };
     skinsmooth_process(
@@ -614,6 +623,7 @@ pub extern "C" fn dt_math_skinsmooth_process(
         excl_ref,
         excl_w as usize,
         excl_h as usize,
+        boost_ref,
         gscale,
         edge_eps,
         texture,
@@ -641,7 +651,7 @@ mod tests {
         let mut b = flat(16, 16, 0.5);
         let before = b.clone();
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 80.0, 50.0, 40.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 80.0, 50.0, 40.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         for (a, c) in before.iter().zip(b.iter()) {
             assert!((a - c).abs() < 1e-5);
         }
@@ -658,7 +668,7 @@ mod tests {
         }
         let before = b.clone();
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 0.0, 50.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 0.0, 50.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         for (a, c) in before.iter().zip(b.iter()) {
             assert!((a - c).abs() < 1e-5);
         }
@@ -678,7 +688,7 @@ mod tests {
         }
         let hf_before = hf_energy(&b, 32, 32);
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         let hf_after = hf_energy(&b, 32, 32);
         assert!(hf_after < hf_before * 0.6, "hf {} -> {}", hf_before, hf_after);
     }
@@ -707,7 +717,7 @@ mod tests {
         }
         let spike_before = b[spike];
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         // the spike pixel is pulled towards the local low (flat 0.5-ish),
         // i.e. far away from its original 0.9
         assert!(
@@ -728,7 +738,7 @@ mod tests {
         }
         let b4 = b.clone();
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         // dense pattern is attenuated by the window (not by repair) -- no
         // catastrophic wiping of the whole structure; just assert the image
         // still varies
@@ -779,7 +789,7 @@ mod tests {
         let mut b = orig.clone();
         let e0 = hf_energy(&b, w, h);
         let inp_b = b.clone();
-        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         let e1 = hf_energy(&b, w, h);
         assert!(e1 < e0 * 0.5, "gate 0 should smooth globally: {} -> {}", e0, e1);
         // gate 100: deeply saturated red (the velvet family) is
@@ -796,7 +806,7 @@ mod tests {
         }
         let red_orig = b2.clone();
         let mut inp_b2 = b2.clone();
-        skinsmooth_process(&inp_b2, &mut b2, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b2, &mut b2, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         for k in 0..w * h {
             for c in 0..3 {
                 let d = (b2[4 * k + c] - red_orig[4 * k + c]).abs();
@@ -833,7 +843,7 @@ mod tests {
         }
         let before = b.clone();
         let inp_b = b.clone();
-        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         let mut strand_moved = 0.0f32;
         let mut skin_moved_sum = 0.0f64;
         let mut skin_n = 0usize;
@@ -897,7 +907,7 @@ mod tests {
         }
         let before = b.clone();
         let inp_b = b.clone();
-        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
         let mut wood_moved = 0.0f32;
         let mut skin_moved_sum = 0.0f64;
         let mut skin_n = 0usize;
@@ -953,7 +963,7 @@ mod tests {
         let before = b.clone();
         let inp_b = b.clone();
         skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 100.0,
-                           Some(&em), ew, eh, 1.0, 0.01, 0.0);
+                           Some(&em), ew, eh, None, 1.0, 0.01, 0.0);
         // contract: mask sampled 1 -> exact (protected), mask sampled 0 ->
         // smoothed (the bilinear band in between transitions, don't assert)
         let sample = |x: usize, y: usize| -> f32 {

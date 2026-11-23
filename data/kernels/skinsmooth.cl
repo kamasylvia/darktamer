@@ -192,7 +192,7 @@ static inline float4 guided_low(read_only image2d_t in, read_only image2d_t mean
 
 kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
                            read_only image2d_t meanyy, read_only image2d_t chromabig,
-                           global const float *excl,
+                           global const float *excl, global const float *boostbuf,
                            write_only image2d_t out,
                            const int iw, const int ih,
                            const int ox, const int oy,
@@ -239,6 +239,14 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float exclv = excl ? excl_sample(excl, emw, emh, ((float)sx + 0.5f) / iw,
                                          ((float)sy + 0.5f) / ih)
                            : 0.0f;
+  // boost bands (under-eye / nasolabial, Ali's inverted mask2): the
+  // attenuation runs STRONGER there -- infraorbital texture is what
+  // users call "tired eyes" and the detail threshold keeps it otherwise
+  const float boostv = boostbuf ? excl_sample(boostbuf, emw, emh,
+                                              ((float)sx + 0.5f) / iw,
+                                              ((float)sy + 0.5f) / ih)
+                                : 0.0f;
+
 
   // blemish detection: isolated large-amplitude spike over a locally
   // smooth area. window is Chebyshev 2R+1 excluding self.
@@ -305,7 +313,8 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float gmag = sqrt((gxr - gxl) * (gxr - gxl) + (gyr - gyl) * (gyr - gyl));
   const float struct_allow = soft_band(gmag, 0.3f * gscale, 1.0f * gscale);
   const float keep = strength * atten_window(mag, t, w) * hmask * allow
-                     * struct_allow * (1.0f - protect * exclv);
+                     * struct_allow * (1.0f - protect * exclv)
+                     * (1.0f - 0.6f * boostv);
   // texture restore: skin-gated fraction of the attenuated band back
   const float att = (1.0f - keep) + texture * 0.01f * keep * allow;
   // the mix ran in log2 space: back to linear before writing

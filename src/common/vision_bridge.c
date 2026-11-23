@@ -486,11 +486,15 @@ static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mas
   }
 }
 
-int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh)
+int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
+                                 float **boost, int32_t *bw, int32_t *bh)
 {
   *mask = NULL;
   *mw = 0;
   *mh = 0;
+  if(boost) *boost = NULL;
+  if(bw) *bw = 0;
+  if(bh) *bh = 0;
   dt_vision_result_t *r = NULL;
   if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json) 
   {
@@ -516,11 +520,13 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   float *m = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *face = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *face_core = (float *)calloc((size_t)emw * emh, sizeof(float));
-  if(!m || !face || !face_core)
+  float *boostm = (float *)calloc((size_t)emw * emh, sizeof(float));
+  if(!m || !face || !face_core || !boostm)
   {
     free(m);
     free(face);
     free(face_core);
+    free(boostm);
     g_object_unref(parser);
     dt_vision_result_free(r);
     return DT_VISION_ERROR;
@@ -580,6 +586,83 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
           _splat_region(pts, emw, emh, m,
                         strcmp(regions[ri], "leftEye") == 0
                           || strcmp(regions[ri], "rightEye") == 0);
+      }
+      // under-eye / nasolabial BOOST bands (Ali's mask2, inverted): the
+      // attenuation runs STRONGER there, not weaker -- infraorbital and
+      // nasolabial skin is exactly where the detail preserve threshold
+      // leaves visible texture users call "tired eyes"
+      {
+        static const gchar *boost_regions[] = { "leftEye", "rightEye" };
+        for(guint bi = 0; bi < G_N_ELEMENTS(boost_regions); bi++)
+        {
+          JsonArray *eregs = json_object_get_array_member(regs, boost_regions[bi]);
+          if(!eregs || json_array_get_length(eregs) < 3) continue;
+          float ex0 = 1e9f, ex1 = -1e9f, ey1 = -1e9f;
+          const guint epn = json_array_get_length(eregs);
+          for(guint i = 0; i < epn; i++)
+          {
+            JsonArray *q = json_array_get_array_element(eregs, i);
+            if(!q) continue;
+            const float qx = json_array_get_double_element(q, 0);
+            const float qy = json_array_get_double_element(q, 1);
+            ex0 = MIN(ex0, qx); ex1 = MAX(ex1, qx);
+            ey1 = MAX(ey1, qy);
+          }
+          if(ex1 <= ex0) continue;
+          const int bx0 = MAX(0, (int)((ex0 - 0.008f) * emw));
+          const int bx1 = MIN(emw - 1, (int)((ex1 + 0.008f) * emw));
+          const int by0 = MAX(0, (int)((ey1 + 0.004f) * emh));
+          const int by1 = MIN(emh - 1, (int)((ey1 + 0.038f) * emh));
+          for(int y = by0; y <= by1; y++)
+            for(int x = bx0; x <= bx1; x++)
+              boostm[(size_t)y * emw + x] = 0.7f;
+        }
+        // nasolabial: nose bottom point to each mouth corner, thin discs
+        JsonArray *nose = json_object_get_array_member(regs, "nose");
+        JsonArray *lips = json_object_get_array_member(regs, "outerLips");
+        if(nose && lips && json_array_get_length(nose) > 0
+           && json_array_get_length(lips) > 1)
+        {
+          float nx = 1e9f, ny = -1e9f;
+          const guint nn = json_array_get_length(nose);
+          for(guint i = 0; i < nn; i++)
+          {
+            JsonArray *q = json_array_get_array_element(nose, i);
+            if(!q) continue;
+            const float qy = json_array_get_double_element(q, 1);
+            if(qy > ny)
+            {
+              ny = qy;
+              nx = json_array_get_double_element(q, 0);
+            }
+          }
+          float cx0 = 1e9f, cx1 = -1e9f, cy0 = 0.0f;
+          const guint ln = json_array_get_length(lips);
+          for(guint i = 0; i < ln; i++)
+          {
+            JsonArray *q = json_array_get_array_element(lips, i);
+            if(!q) continue;
+            const float qx = json_array_get_double_element(q, 0);
+            if(qx < cx0) { cx0 = qx; cy0 = json_array_get_double_element(q, 1); }
+            if(qx > cx1) { cx1 = qx; cy0 = json_array_get_double_element(q, 1); }
+          }
+          const float fr = MAX(3.0f, 0.012f * emh);
+          if(nx < 1e8f && cx1 > cx0)
+          {
+            const float corners[2] = { cx0, cx1 };
+            for(int side = 0; side < 2; side++)
+            {
+              const int steps = 8;
+              for(int st = 0; st <= steps; st++)
+              {
+                const float tt = (float)st / steps;
+                _splat_disc(boostm, emw, emh,
+                            nx + (corners[side] - nx) * tt,
+                            ny + (cy0 - ny) * tt, fr);
+              }
+            }
+          }
+        }
       }
       // bangs band: protect the fringe strip between the contour top and
       // the brow line when its measured raw-gradient energy says fringe
@@ -650,6 +733,10 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   }
   free(face);
   free(face_core);
+  if(boost) *boost = boostm;
+  else free(boostm);
+  if(bw) *bw = emw;
+  if(bh) *bh = emh;
   g_object_unref(parser);
   dt_vision_result_free(r);
 

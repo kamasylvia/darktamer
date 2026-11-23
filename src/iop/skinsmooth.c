@@ -708,6 +708,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   cl_mem dev_log2 = NULL;
   cl_mem dev_chroma = NULL;
   cl_mem dev_m = NULL;
+  cl_mem dev_vtmp = NULL;
   cl_mem dev_excl = NULL;
   cl_mem dev_boost = NULL;
 
@@ -735,6 +736,26 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   float weight = 0.0f;
   for(int l = -wdh; l <= wdh; l++) weight += m[l] = expf(-(l * l) / (2.f * sigma * sigma));
   for(int l = -wdh; l <= wdh; l++) m[l] /= weight;
+
+  // the CPU leg averages the wide chroma band with ONE box mean at 3x
+  // the smoothing radius; three blur passes at 1x are NOT equivalent
+  // (different sigma), which showed up as a 20/255 CPU-vs-CL drift over
+  // 7% of the frame. build a second weight table at the wide radius so
+  // both legs compute the same wide mean.
+  const int rad_big = MAX(1, (int)ceilf(d->radius * 3.0f * gscale));
+  const float sigma_big = _radius_sigma(rad_big);
+  const int wdh_big = (int)ceilf(3.0f * sigma_big);
+  const int wd_big = 2 * wdh_big + 1;
+  const size_t mat_size_big = (size_t)wd_big * sizeof(float);
+  float *mat_big = malloc(mat_size_big);
+  if(mat_big != NULL)
+  {
+    float *mb = mat_big + wdh_big;
+    float sum = 0.0f;
+    for(int l = -wdh_big; l <= wdh_big; l++)
+      sum += mb[l] = expf(-(l * l) / (2.f * sigma_big * sigma_big));
+    for(int l = -wdh_big; l <= wdh_big; l++) mb[l] /= sum;
+  }
 
   const float t = (d->detail / 100.0f) * 0.42f * gscale + 0.06f; // log2-domain band
   const float w = 0.25f;
@@ -823,6 +844,11 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   if(dev_log2 == NULL) goto error;
   dev_chroma = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
   if(dev_chroma == NULL) goto error;
+  // vertical-pass scratch: an in-place read/write of the same image is
+  // undefined across work-groups (neighbouring blocks may read rows the
+  // current one has already overwritten)
+  dev_vtmp = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
+  if(dev_vtmp == NULL) goto error;
   dev_m = dt_opencl_copy_host_to_device_constant(devid, mat_size, mat);
   if(dev_m == NULL) goto error;
 
@@ -832,8 +858,13 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   // separable blur chains then give meanI (dev_low.rgb), meanY
   // (dev_low.w) and meanY*meanY (dev_high.r) -- the mix kernel combines
   // them into a = cov/(cov+eps) and low = a*log(in) + meanI - a*meanY
+  // work-group sizes, not the device roundup: the local size must
+  // divide the global size exactly or the driver rejects the launch
+  // with CL_INVALID_WORK_GROUP_SIZE (measured on Apple M4: skinsmooth
+  // silently fell back to the CPU leg on every run until this was
+  // fixed -- the CL code had never actually executed there)
   size_t sizes[2], local[2];
-  sizes[0] = ROUNDUPDWD(iw, devid); sizes[1] = ROUNDUPDHT(ih, devid);
+  sizes[0] = ROUNDUP(iw, hblocksize); sizes[1] = ih;
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_prep,
     iw, ih,
     CLARG(dev_in), CLARG(dev_log), CLARG(dev_log2), CLARG(dev_chroma));
@@ -851,35 +882,72 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
   if(err != CL_SUCCESS) goto error;
 
-  sizes[0] = ROUNDUPDWD(iw, devid); sizes[1] = ROUNDUPDHT(ih, devid);
+  sizes[0] = iw; sizes[1] = ROUNDUP(ih, vblocksize);
   local[0] = 1; local[1] = vblocksize;
   err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
-    CLARG(dev_low), CLARG(dev_low),
+    CLARG(dev_low), CLARG(dev_vtmp),
     CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
     CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
   if(err != CL_SUCCESS) goto error;
-  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
-    CLARG(dev_high), CLARG(dev_high),
-    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-    CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
-  if(err != CL_SUCCESS) goto error;
-
-  // wide-radius chroma mean for the low-band chroma replacement:
-  // three more h+v iterations of the SAME radius on the chroma buffer
-  // (repeated box passes widen the kernel the same way the iterated
-  // box mean does), ping-ponging dev_chroma against dev_log, whose
-  // contents are consumed by then
-  for(int pass = 0; pass < 3; pass++)
   {
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
-      CLARG(dev_chroma), CLARG(dev_log),
-      CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-      CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
+    const size_t src_o[3] = { 0, 0, 0 }, dst_o[3] = { 0, 0, 0 };
+    const size_t region[3] = { (size_t)iw, (size_t)ih, 1 };
+    err = dt_opencl_enqueue_copy_image(devid, dev_vtmp, dev_low, src_o, dst_o, region);
     if(err != CL_SUCCESS) goto error;
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
-      CLARG(dev_log), CLARG(dev_chroma),
-      CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-      CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
+  }
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
+    CLARG(dev_high), CLARG(dev_vtmp),
+    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+    CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
+  if(err != CL_SUCCESS) goto error;
+  {
+    const size_t src_o[3] = { 0, 0, 0 }, dst_o[3] = { 0, 0, 0 };
+    const size_t region[3] = { (size_t)iw, (size_t)ih, 1 };
+    err = dt_opencl_enqueue_copy_image(devid, dev_vtmp, dev_high, src_o, dst_o, region);
+    if(err != CL_SUCCESS) goto error;
+  }
+
+  // wide-radius chroma mean for the low-band chroma replacement, with
+  // its own weight table so it matches the CPU's single rad*3 box mean
+  // exactly (the old three-passes-at-1x approach had a different sigma
+  // and drove a 20/255 drift between the legs)
+  if(mat_big != NULL)
+  {
+    cl_mem dev_m_big = dt_opencl_copy_host_to_device_constant(devid, mat_size_big, mat_big);
+    if(dev_m_big != NULL)
+    {
+      int hblocksize_big;
+      dt_opencl_local_buffer_t hloc_big
+        = (dt_opencl_local_buffer_t){ .xoffset = 2 * wdh_big, .xfactor = 1, .yoffset = 0,
+                                      .yfactor = 1, .cellsize = sizeof(float) * 4,
+                                      .overhead = 0, .sizex = 1 << 16, .sizey = 1 };
+      hblocksize_big = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_h, &hloc_big)
+                         == CL_SUCCESS ? hloc_big.sizex : 1;
+      int vblocksize_big;
+      dt_opencl_local_buffer_t vloc_big
+        = (dt_opencl_local_buffer_t){ .xoffset = 1, .xfactor = 1, .yoffset = 2 * wdh_big,
+                                      .yfactor = 1, .cellsize = sizeof(float) * 4,
+                                      .overhead = 0, .sizex = 1, .sizey = 1 << 16 };
+      vblocksize_big = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_v, &vloc_big)
+                         == CL_SUCCESS ? vloc_big.sizey : 1;
+
+      sizes[0] = ROUNDUP(iw, hblocksize_big); sizes[1] = ih;
+      local[0] = hblocksize_big; local[1] = 1;
+      err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
+        CLARG(dev_chroma), CLARG(dev_log),
+        CLARG(dev_m_big), CLARG(wdh_big), CLARG(iw), CLARG(ih),
+        CLARG(hblocksize_big), CLLOCAL((hblocksize_big + 2 * wdh_big) * sizeof(float)));
+      if(err == CL_SUCCESS)
+      {
+        sizes[0] = iw; sizes[1] = ROUNDUP(ih, vblocksize_big);
+        local[0] = 1; local[1] = vblocksize_big;
+        err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
+          CLARG(dev_log), CLARG(dev_chroma),
+          CLARG(dev_m_big), CLARG(wdh_big), CLARG(iw), CLARG(ih),
+          CLARG(vblocksize_big), CLLOCAL((vblocksize_big + 2 * wdh_big) * sizeof(float)));
+      }
+      dt_opencl_release_mem_object(dev_m_big);
+    }
     if(err != CL_SUCCESS) goto error;
   }
 
@@ -897,6 +965,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   if(err != CL_SUCCESS) goto error;
 
 error:
+  dt_opencl_release_mem_object(dev_vtmp);
   dt_opencl_release_mem_object(dev_boost);
   dt_opencl_release_mem_object(dev_excl);
   dt_opencl_release_mem_object(dev_m);
@@ -905,6 +974,7 @@ error:
   dt_opencl_release_mem_object(dev_chroma);
   dt_opencl_release_mem_object(dev_high);
   dt_opencl_release_mem_object(dev_low);
+  free(mat_big);
   free(mat);
   return err;
 }

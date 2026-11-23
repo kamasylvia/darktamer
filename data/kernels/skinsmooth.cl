@@ -32,26 +32,35 @@ kernel void skinsmooth_blur_h(read_only image2d_t in, write_only image2d_t out,
   const int begin = (x / lb) * lb - wdh;
 
   int l = lx + wdh;
-  for(int c = 0; c < 4; c++)
+  // the four channels are loaded into the shared window once; every
+  // channel is then accumulated from that window and written as ONE
+  // float4 -- the original loop wrote a scalar broadcast over the whole
+  // pixel from inside the channel loop, so RGB were overwritten by the
+  // alpha result and the vertical pass only ever blurred alpha
+  for(int j = l; j < lb + 2 * wdh; j += lb)
   {
-    for(int j = l; j < lb + 2 * wdh; j += lb)
+    const int xx = clamp(begin + j, 0, width - 1);
+    const float4 v = read_imagef(in, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE,
+                                 (int2)(xx, y));
+    // the whole pipeline runs in log2 space (proportional contrast):
+    // scene-linear skin high band is ~0.001 and invisible. the h pass
+    // converts once, everything downstream stays log
+    lo[j * 4 + 0] = log2(max(v.x, 1e-6f));
+    lo[j * 4 + 1] = log2(max(v.y, 1e-6f));
+    lo[j * 4 + 2] = log2(max(v.z, 1e-6f));
+    lo[j * 4 + 3] = v.w;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if(x < width && y < height)
+  {
+    float4 acc = (float4)(0.0f);
+    for(int k = 0; k < 2 * wdh + 1; k++)
     {
-      const int xx = clamp(begin + j, 0, width - 1);
-      const float4 v = read_imagef(in, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE,
-                                   (int2)(xx, y));
-      // the whole pipeline runs in log2 space (proportional contrast):
-      // scene-linear skin high band is ~0.001 and invisible. the h pass
-      // converts once, everything downstream stays log
-      lo[j * 4 + c] = c < 3 ? log2(max(v[c], 1e-6f)) : v[3];
+      const float4 w = (float4)(m[k]);
+      acc += w * (float4)(lo[(lx + k) * 4 + 0], lo[(lx + k) * 4 + 1],
+                          lo[(lx + k) * 4 + 2], lo[(lx + k) * 4 + 3]);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if(x < width && y < height)
-    {
-      float acc = 0.0f;
-      for(int k = 0; k < 2 * wdh + 1; k++) acc += m[k] * lo[(lx + k) * 4 + c];
-      write_imagef(out, (int2)(x, y), (float4)(x < width ? acc : 0.0f));
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    write_imagef(out, (int2)(x, y), acc);
   }
 }
 
@@ -67,23 +76,29 @@ kernel void skinsmooth_blur_v(read_only image2d_t in, write_only image2d_t out,
   const int begin = (y / lb) * lb - wdh;
 
   int l = ly + wdh;
-  for(int c = 0; c < 4; c++)
+  // same fix as the horizontal pass: load the window once, accumulate
+  // all four channels, write one float4
+  for(int j = l; j < lb + 2 * wdh; j += lb)
   {
-    for(int j = l; j < lb + 2 * wdh; j += lb)
+    const int yy = clamp(begin + j, 0, height - 1);
+    const float4 v = read_imagef(in, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE,
+                                 (int2)(x, yy));
+    lo[j * 4 + 0] = v.x;
+    lo[j * 4 + 1] = v.y;
+    lo[j * 4 + 2] = v.z;
+    lo[j * 4 + 3] = v.w;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if(x < width && y < height)
+  {
+    float4 acc = (float4)(0.0f);
+    for(int k = 0; k < 2 * wdh + 1; k++)
     {
-      const int yy = clamp(begin + j, 0, height - 1);
-      const float4 v = read_imagef(in, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE,
-                                   (int2)(x, yy));
-      lo[j * 4 + c] = v[c];
+      const float4 w = (float4)(m[k]);
+      acc += w * (float4)(lo[(ly + k) * 4 + 0], lo[(ly + k) * 4 + 1],
+                          lo[(ly + k) * 4 + 2], lo[(ly + k) * 4 + 3]);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if(x < width && y < height)
-    {
-      float acc = 0.0f;
-      for(int k = 0; k < 2 * wdh + 1; k++) acc += m[k] * lo[(ly + k) * 4 + c];
-      write_imagef(out, (int2)(x, y), (float4)(acc));
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    write_imagef(out, (int2)(x, y), acc);
   }
 }
 

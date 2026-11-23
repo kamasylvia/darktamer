@@ -1012,7 +1012,15 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // exactly the kind of quiet mismatch #18 is about), opt this module out
   // of the GPU pipe whenever the slider is engaged: the pixelpipe then
   // runs the whole module on the CPU and the result matches the export.
-  if(p->spot > 0.0f) piece->process_cl_ready = FALSE;
+  // NOTE 2026-11-24: the CL kernel still carries the OLD threshold
+  // calibration (covariance eps 0.003, t 0.06-0.48, structure band
+  // 0.3-1.0). The CPU core was recalibrated against measured magnitudes
+  // (see 1da8d82164) and now actually smooths; the CL leg with the old
+  // constants smooths almost nothing, so leaving it enabled means "OpenCL
+  // on = the sliders look dead", which is what user testing kept
+  // reporting. Until the kernel is ported to the new calibration, route
+  // the whole module to the CPU. This costs performance, not correctness.
+  piece->process_cl_ready = FALSE;
 #endif
 }
 

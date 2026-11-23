@@ -997,6 +997,15 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->edge_eps = 0.001f * powf(10.0f, p->edge / 50.0f);
   d->texture = p->texture;
   d->spot = p->spot;
+
+#ifdef HAVE_OPENCL
+  // the pigment-spot pass is CPU-only for now. rather than let the CL leg
+  // silently skip it (the slider would do nothing with OpenCL on, which is
+  // exactly the kind of quiet mismatch #18 is about), opt this module out
+  // of the GPU pipe whenever the slider is engaged: the pixelpipe then
+  // runs the whole module on the CPU and the result matches the export.
+  if(p->spot > 0.0f) piece->process_cl_ready = FALSE;
+#endif
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

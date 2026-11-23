@@ -367,6 +367,7 @@ pub fn skinsmooth_process(
     let mut spot_w = vec![0.0f32; np];
     let mut spot_surround: Option<Vec<f32>> = None;
     let spot_amt = (spot / 100.0).clamp(0.0, 1.0);
+
     if spot_amt > 0.0 {
         // surround reference: a wide box mean is contaminated at the
         // rim of the blob (the window still covers damaged pixels), so

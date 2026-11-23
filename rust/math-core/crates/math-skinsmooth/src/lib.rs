@@ -10,6 +10,8 @@
 //! Buffer layout matches the C pixelpipe: 4 floats per pixel (RGB + alpha
 //! passthrough), row-major, no padding.
 
+pub mod reshape;
+
 /// iterated box mean -- replicating `dt_box_mean()` semantics exactly:
 /// a shrinking window at the edges (each edge pixel divides by the number
 /// of in-window hits, hits--/hits++ as the window slides past the borders).

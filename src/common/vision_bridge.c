@@ -394,6 +394,96 @@ void dt_vision_result_free(dt_vision_result_t *r)
   g_free(r);
 }
 
+// -- face contour for reshaping ------------------------------------------------
+
+int dt_vision_get_face_contour(int32_t imgid, float **pts, int32_t *n,
+                               float *cx, float *cy)
+{
+  *pts = NULL;
+  *n = 0;
+  *cx = 0.0f;
+  *cy = 0.0f;
+  dt_vision_result_t *r = NULL;
+  if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json)
+  {
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+
+  JsonParser *parser = json_parser_new();
+  GError *err = NULL;
+  if(!json_parser_load_from_data(parser, r->json, -1, &err))
+  {
+    g_clear_error(&err);
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  JsonNode *root = json_parser_get_root(parser);
+  JsonObject *obj = json_node_get_object(root);
+  if(!json_object_has_member(obj, "faces"))
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  JsonArray *faces = json_object_get_array_member(obj, "faces");
+  if(json_array_get_length(faces) < 1)
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  JsonObject *faceo = json_array_get_object_element(faces, 0);
+  if(!json_object_has_member(faceo, "regions"))
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  JsonObject *regs = json_object_get_object_member(faceo, "regions");
+  if(!json_object_has_member(regs, "faceContour"))
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  JsonArray *contour = json_object_get_array_member(regs, "faceContour");
+  const guint cnt = json_array_get_length(contour);
+  if(cnt < 3)
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+
+  float *out_pts = g_try_malloc((size_t)cnt * 2 * sizeof(float));
+  if(!out_pts)
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  double sx = 0.0, sy = 0.0;
+  for(guint i = 0; i < cnt; i++)
+  {
+    JsonArray *p = json_array_get_array_element(contour, i);
+    const double x = json_array_get_double_element(p, 0);
+    const double y = json_array_get_double_element(p, 1);
+    out_pts[2 * i] = (float)x;
+    out_pts[2 * i + 1] = (float)y;
+    sx += x;
+    sy += y;
+  }
+  *pts = out_pts;
+  *n = (int32_t)cnt;
+  *cx = (float)(sx / cnt);
+  *cy = (float)(sy / cnt);
+  g_object_unref(parser);
+  dt_vision_result_free(r);
+  return DT_VISION_OK;
+}
+
 // -- exclusion mask ------------------------------------------------------------
 
 // soft disc splat: 1 inside 0.75r, cosine falloff to r, max-blended

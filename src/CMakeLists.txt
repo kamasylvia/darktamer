@@ -296,6 +296,7 @@ if(CARGO_EXE)
             ${CARGO_EXE} build --release --manifest-path ${MATHCORE_DIR}/Cargo.toml
             --target-dir ${CMAKE_BINARY_DIR}/rust-math
     DEPENDS ${MATHCORE_DIR}/crates/math-skinsmooth/src/lib.rs
+            ${MATHCORE_DIR}/crates/math-skinsmooth/src/reshape.rs
             ${MATHCORE_DIR}/crates/math-skinsmooth/Cargo.toml
             ${MATHCORE_DIR}/crates/math-framing/src/lib.rs
             ${MATHCORE_DIR}/crates/math-framing/Cargo.toml

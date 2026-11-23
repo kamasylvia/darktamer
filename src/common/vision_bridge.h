@@ -52,6 +52,13 @@ typedef struct dt_vision_result_t
 // on success; *out is freed with dt_vision_result_free().
 int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out);
 
+/** face contour for reshape-style warping: normalized TOP-left points
+    (x, y interleaved, count in *n) of the largest detected face, plus
+    the contour centroid. NULL points when no face was found. Caller
+    frees with g_free(). */
+int dt_vision_get_face_contour(int32_t imgid, float **pts, int32_t *n,
+                               float *cx, float *cy);
+
 // rasterize the face-feature exclusion mask (eyes, brows, lips -- soft
 // discs along the landmark segments) at DT_VISION_EXCL_WIDTH resolution.
 // Returns DT_VISION_OK, mask is malloc'd (w*h floats, row-major,

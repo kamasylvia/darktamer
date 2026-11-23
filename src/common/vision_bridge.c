@@ -21,7 +21,7 @@
 //   <sha1(path|mtime|schema)>.json   semantic dump (versioned schema)
 //   <sha1>.mask                      int32 w,h + w*h float subject mask
 //
-// json schema v1 (all coords normalized, origin bottom-left):
+// json schema v1:
 //   {"version":1,"width":W,"height":H,
 //    "faces":[{"rect":[x,y,w,h],
 //      "regions":{"faceContour":[[x,y]..],"leftEye":..,"rightEye":..,
@@ -30,8 +30,10 @@
 //    "joints":{"leftShoulder":[x,y,confidence]..},
 //    "subject_mask":{"w":W,"h":H}}
 //
-// coordinate convention: all normalized coords in the json are TOP-left
-// origin (raster rows run down), matching the subject mask buffer
+// coordinate convention: the face regions are normalized TOP-left (the
+// analyzer flips them at write time); the joints are normalized
+// BOTTOM-left (raw Vision values -- consumers flip, see
+// dt_vision_get_body_joints); masks are TOP-left rasters
 
 #include "common/vision_bridge.h"
 
@@ -481,6 +483,107 @@ int dt_vision_get_face_contour(int32_t imgid, float **pts, int32_t *n,
   *cy = (float)(sy / cnt);
   g_object_unref(parser);
   dt_vision_result_free(r);
+  return DT_VISION_OK;
+}
+
+// canonical slot order for dt_vision_get_body_joints(); the names match
+// the VNHumanBodyPoseObservation joint keys written by vision_osx.mm
+static const char *joint_names[DT_VISION_N_JOINTS] = {
+  "neck", "root",
+  "leftShoulder", "rightShoulder",
+  "leftHip", "rightHip",
+  "leftKnee", "rightKnee",
+  "leftAnkle", "rightAnkle",
+  "leftElbow", "rightElbow",
+  "leftWrist", "rightWrist"
+};
+
+int dt_vision_get_body_joints(int32_t imgid, float **joints)
+{
+  *joints = NULL;
+  dt_vision_result_t *r = NULL;
+  if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json)
+  {
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+
+  JsonParser *parser = json_parser_new();
+  GError *err = NULL;
+  if(!json_parser_load_from_data(parser, r->json, -1, &err))
+  {
+    g_clear_error(&err);
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  JsonObject *obj = json_node_get_object(json_parser_get_root(parser));
+  if(!json_object_has_member(obj, "joints"))
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  JsonObject *jo = json_object_get_object_member(obj, "joints");
+
+  // fixed-slot triplets (x, y, confidence); x/y flipped to TOP-left --
+  // the json stores the raw Vision bottom-left values here, unlike the
+  // face regions which the analyzer flips at write time
+  float *out = malloc((size_t)DT_VISION_N_JOINTS * 3 * sizeof(float));
+  if(!out)
+  {
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  for(int s = 0; s < DT_VISION_N_JOINTS; s++)
+  {
+    out[3 * s] = NAN;
+    out[3 * s + 1] = NAN;
+    out[3 * s + 2] = 0.0f;
+    if(json_object_has_member(jo, joint_names[s]))
+    {
+      JsonArray *p = json_object_get_array_member(jo, joint_names[s]);
+      if(json_array_get_length(p) >= 2)
+      {
+        out[3 * s] = (float)json_array_get_double_element(p, 0);
+        out[3 * s + 1] = 1.0f - (float)json_array_get_double_element(p, 1);
+        out[3 * s + 2] = json_array_get_length(p) >= 3
+                           ? (float)json_array_get_double_element(p, 2)
+                           : 0.0f;
+      }
+    }
+  }
+  g_object_unref(parser);
+  dt_vision_result_free(r);
+  *joints = out;
+  return DT_VISION_OK;
+}
+
+int dt_vision_get_subject_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh)
+{
+  *mask = NULL;
+  *mw = 0;
+  *mh = 0;
+  dt_vision_result_t *r = NULL;
+  if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->subject_mask)
+  {
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  const size_t n = (size_t)r->subject_w * r->subject_h;
+  float *out = malloc(n * sizeof(float));
+  if(!out)
+  {
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  memcpy(out, r->subject_mask, n * sizeof(float));
+  const int32_t w = r->subject_w, h = r->subject_h;
+  dt_vision_result_free(r);
+  *mask = out;
+  *mw = w;
+  *mh = h;
   return DT_VISION_OK;
 }
 

@@ -59,6 +59,41 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out);
 int dt_vision_get_face_contour(int32_t imgid, float **pts, int32_t *n,
                                float *cx, float *cy);
 
+/** canonical body-pose joint slots for the reshape zones; the accessor
+    fills exactly these slots (index = the C ABI order shared with the
+    rust core), NaN when the joint was not detected. */
+typedef enum dt_vision_joint_slot_t
+{
+  DT_JOINT_NECK = 0,
+  DT_JOINT_ROOT,         // pelvis
+  DT_JOINT_LEFT_SHOULDER,
+  DT_JOINT_RIGHT_SHOULDER,
+  DT_JOINT_LEFT_HIP,
+  DT_JOINT_RIGHT_HIP,
+  DT_JOINT_LEFT_KNEE,
+  DT_JOINT_RIGHT_KNEE,
+  DT_JOINT_LEFT_ANKLE,
+  DT_JOINT_RIGHT_ANKLE,
+  DT_JOINT_LEFT_ELBOW,
+  DT_JOINT_RIGHT_ELBOW,
+  DT_JOINT_LEFT_WRIST,
+  DT_JOINT_RIGHT_WRIST,
+  DT_VISION_N_JOINTS     // 14
+} dt_vision_joint_slot_t;
+
+/** body-pose joints for reshape-style warping: malloc'd array of
+    DT_VISION_N_JOINTS triplets (x, y, confidence), x/y normalized
+    TOP-left (the json stores bottom-left, flipped here), NaN x/y when
+    the joint is missing (confidence then carries the raw value or 0).
+    Caller frees with free(). */
+int dt_vision_get_body_joints(int32_t imgid, float **joints);
+
+/** foreground subject mask (person silhouette, 0..1) at the analysis
+    resolution: malloc'd row-major TOP-left raster, gate for the body
+    reshape zones. Returns DT_VISION_UNSUPPORTED (mask NULL) when the
+    analysis produced no mask. Caller frees with free(). */
+int dt_vision_get_subject_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh);
+
 // rasterize the face-feature exclusion mask (eyes, brows, lips -- soft
 // discs along the landmark segments) at DT_VISION_EXCL_WIDTH resolution.
 // Returns DT_VISION_OK, mask is malloc'd (w*h floats, row-major,

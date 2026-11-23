@@ -71,7 +71,7 @@
 #include "iop/iop_api.h"
 #include "common/vision_bridge.h"
 
-DT_MODULE_INTROSPECTION(4, dt_iop_skinsmooth_params_t)
+DT_MODULE_INTROSPECTION(5, dt_iop_skinsmooth_params_t)
 
 #define MAX_RADIUS 100
 // median window radius for blemish repair (odd, in full-res px)
@@ -87,11 +87,12 @@ typedef struct dt_iop_skinsmooth_params_t
   float protect;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "face feature protect"
   float edge;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "edge preserve"
   float texture;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "texture restore"
+  float spot;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "spot removal"
 } dt_iop_skinsmooth_params_t;
 
 typedef struct dt_iop_skinsmooth_gui_data_t
 {
-  GtkWidget *radius, *strength, *detail, *blemish, *skingate, *protect, *edge, *texture;
+  GtkWidget *radius, *strength, *detail, *blemish, *spot, *skingate, *protect, *edge, *texture;
   GtkWidget *extra_expander;
   GtkWidget *extra_toggle;
 } dt_iop_skinsmooth_gui_data_t;
@@ -106,6 +107,7 @@ typedef struct dt_iop_skinsmooth_data_t
   float protect;
   float edge_eps;    // guided-filter edge threshold (log2 luminance var)
   float texture;     // 0..100 skin-texture restore fraction
+  float spot;        // 0..100 low-frequency spot repair fraction
   // lazily fetched face-feature exclusion mask (Vision bridge), cached
   // per pipe node for this image
   float *excl;
@@ -162,8 +164,9 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
   // field-by-field migration: the old sizeof-minus-N memcpy trick
   // silently assumes the struct still has the OLD version's layout, and
   // every new slider turns that into an over-read of the stored blob.
-  // v1 = 4 floats, v2 = +skingate, v3 = +protect, v4 = +edge +texture
-  if(old_version >= 1 && old_version <= 3)
+  // v1 = 4 floats, v2 = +skingate, v3 = +protect, v4 = +edge +texture,
+  // v5 = +spot
+  if(old_version >= 1 && old_version <= 4)
   {
     const float *o = (const float *)old_params;
     dt_iop_skinsmooth_params_t *p = calloc(1, sizeof(dt_iop_skinsmooth_params_t));
@@ -173,11 +176,20 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
     p->blemish = o[3];
     p->skingate = old_version >= 2 ? o[4] : 100.0f;
     p->protect = old_version >= 3 ? o[5] : 100.0f;
-    p->edge = 50.0f;
-    p->texture = 0.0f;
+    if(old_version >= 4)
+    {
+      p->edge = o[6];
+      p->texture = o[7];
+    }
+    else
+    {
+      p->edge = 50.0f;
+      p->texture = 0.0f;
+    }
+    p->spot = 0.0f;
     *new_params = p;
     *new_size = sizeof(dt_iop_skinsmooth_params_t);
-    *new_version = 4;
+    *new_version = 5;
     return 0;
   }
   return 1;
@@ -530,7 +542,7 @@ void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
                                 float blemish, float skingate, float protect,
                                 const float *excl, int excl_w, int excl_h,
                                 const float *boost,
-                                float gscale, float edge_eps, float texture);
+                                float gscale, float edge_eps, float texture, float spot);
 #endif
 
 void process(dt_iop_module_t *self,
@@ -592,7 +604,7 @@ void process(dt_iop_module_t *self,
   dt_math_skinsmooth_process(in, out, iw, ih, ox, oy, width, height,
                              d->radius * gscale, d->strength, d->detail,
                              d->blemish, d->skingate, d->protect, excl, ew, eh,
-                             d->boost, gscale, d->edge_eps, d->texture);
+                             d->boost, gscale, d->edge_eps, d->texture, d->spot);
 #else
   const size_t npixels = (size_t)iw * ih;
 
@@ -914,6 +926,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // variance: 0 -> 1e-3 (blur everything), 100 -> 1e-1 (barely smooth)
   d->edge_eps = 0.001f * powf(10.0f, p->edge / 50.0f);
   d->texture = p->texture;
+  d->spot = p->spot;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -982,6 +995,13 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_format(g->blemish, "%");
   gtk_widget_set_tooltip_text(g->blemish, _("detect isolated spots (pimples, marks) and fill them"
                                             " from the surrounding skin; 0 disables"));
+
+  g->spot = dt_bauhaus_slider_from_params(self, N_("spot"));
+  dt_bauhaus_slider_set_format(g->spot, "%");
+  gtk_widget_set_tooltip_text(g->spot, _("remove compact pigment spots -- moles, birthmarks, "
+                                         "stubborn marks -- that live in the low band, where the "
+                                         "blemish repair cannot see them; the spot is pulled to the "
+                                         "surrounding skin colour while the pore grain stays"));
 
   g->skingate = dt_bauhaus_slider_from_params(self, N_("skingate"));
   dt_bauhaus_slider_set_format(g->skingate, "%");

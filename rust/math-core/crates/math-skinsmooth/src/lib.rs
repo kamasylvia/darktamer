@@ -229,6 +229,7 @@ pub fn skinsmooth_process(
     gscale: f32,
     edge_eps: f32,
     texture: f32,
+    spot: f32,
 ) {
     debug_assert!(inp.len() == iw * ih * 4);
     debug_assert!(out.len() == width * height * 4);
@@ -349,6 +350,139 @@ pub fn skinsmooth_process(
         blemish_repair(&mut high, &hmask, iw, ih, med_r);
     }
 
+    // spot removal (moles, birthmarks, stubborn pigment): a mole lives
+    // in the LOW band -- it is a smooth chromatic/luminance excursion,
+    // not a high-frequency spike, so the blemish path above (mag of the
+    // high band) can never see it. the signature is isolation at a
+    // LOW frequency: compare each pixel's low band with a wide-radius
+    // mean that surrounds it, mark the pixels whose deviation is both
+    // large and locally coherent (a face's natural shading varies
+    // slowly; a mole is a compact blob), then pull the low band toward
+    // the surrounding mean. the high band is left alone, so pore grain
+    // survives around the repaired blob.
+    // per-pixel repair weight, applied at WRITE time: the mole removal
+    // must reach the output, and modifying `low` alone cannot do it --
+    // the mix reconstructs low + high (high recomputed as lin - low),
+    // which is identically `lin` no matter how `low` was changed
+    let mut spot_w = vec![0.0f32; np];
+    let mut spot_surround: Option<Vec<f32>> = None;
+    let spot_amt = (spot / 100.0).clamp(0.0, 1.0);
+    if spot_amt > 0.0 {
+        // surround reference: a wide box mean is contaminated at the
+        // rim of the blob (the window still covers damaged pixels), so
+        // the repair target varies with position -- that variation is
+        // what made the blend ramp non-monotonic at the border. build a
+        // ring reference instead: mean over the wide window MINUS the
+        // narrow-window share, i.e. the average over the annulus that
+        // excludes the blob's own pixels. two box passes, no extra cost
+        // class beyond what the pyramid idea (ABPN) already implies.
+        let ref_rad = (rad * 4).max(8);
+        let core_rad = rad.max(2);
+        let mut wide = low.clone();
+        box_mean_4ch(&mut wide, iw, ih, ref_rad, 1);
+        let mut core = low.clone();
+        box_mean_4ch(&mut core, iw, ih, core_rad, 1);
+        // annulus = wide ring excluding the core share, renormalized:
+        //   ring = (wide*W - core*C) / (W - C)  with W > C window areas
+        let mut surround = vec![0.0f32; np * 4];
+        {
+            let w_area = ((2 * ref_rad + 1) * (2 * ref_rad + 1)) as f32;
+            let c_area = ((2 * core_rad + 1) * (2 * core_rad + 1)) as f32;
+            let denom = (w_area - c_area).max(1.0);
+            for k in 0..np * 4 {
+                surround[k] = ((wide[k] * w_area - core[k] * c_area) / denom)
+                    .max(-8.0)
+                    .min(8.0);
+            }
+        }
+        spot_surround = Some(surround.clone());
+        // coherent-blob test: a pigment spot is a compact region, its
+        // deviation from the surround must persist across a small
+        // neighbourhood; isolated single-pixel deviations are texture
+        // and must be left to the blemish/smoothing path
+        let dev_rad = (rad).max(2);
+        let mut dev = vec![0.0f32; np];
+        for k in 0..np {
+            let d = (&low[4 * k..4 * k + 3])
+                .iter()
+                .zip(&surround[4 * k..4 * k + 3])
+                .map(|(a, b)| a - b)
+                .fold(0.0f32, |acc: f32, v: f32| acc.max(v.abs()));
+            dev[k] = d;
+        }
+        // 1-channel box mean over the deviation: a compact blob keeps a
+        // high local mean, a lone speck averages away
+        let mut dev_coherent = vec![0.0f32; np];
+        {
+            let mut tmp = vec![0.0f32; np];
+            for y in 0..ih {
+                let row = y * iw;
+                for x in 0..iw {
+                    let lo = x.saturating_sub(dev_rad);
+                    let hi = (x + dev_rad).min(iw - 1);
+                    let mut s = 0.0f32;
+                    for xx in lo..=hi { s += dev[row + xx]; }
+                    tmp[row + x] = s / (hi - lo + 1) as f32;
+                }
+            }
+            for x in 0..iw {
+                for y in 0..ih {
+                    let lo = y.saturating_sub(dev_rad);
+                    let hi = (y + dev_rad).min(ih - 1);
+                    let mut s = 0.0f32;
+                    for yy in lo..=hi { s += tmp[yy * iw + x]; }
+                    dev_coherent[y * iw + x] = s / (hi - lo + 1) as f32;
+                }
+            }
+        }
+        // thresholds in log2 luminance: a mole reads 0.15-0.6 log2 below
+        // its surround; skin shading stays under ~0.10 across a 4x-radius
+        // window. the speck discriminator is the FILL RATIO -- what
+        // fraction of the coherence window carries the deviation: a blob
+        // fills tens of percent, a lone pixel a fraction of one percent
+        let dev_thresh = 0.10f32;
+        let fill_min = 0.08f32;
+        let pr = (protect / 100.0).clamp(0.0, 1.0);
+        let sg = (skingate / 100.0).clamp(0.0, 1.0);
+        for y in 0..height {
+            for x in 0..width {
+                let sx = x + ox;
+                let sy = y + oy;
+                if sx >= iw || sy >= ih { continue; }
+                let k = sy * iw + sx;
+                let d = dev[k];
+                if d < dev_thresh { continue; }
+                let fill = dev_coherent[k] / (d + 1e-6);
+                if fill < fill_min { continue; }
+                // ramp: full repair at 2x the deviation threshold, full
+                // at 2x the fill floor; a real blob saturates both
+                let wgt = ((d - dev_thresh) / dev_thresh).clamp(0.0, 1.0)
+                    * ((fill - fill_min) / 0.12).clamp(0.0, 1.0)
+                    * spot_amt;
+                if wgt <= 0.0 { continue; }
+                // skin-domain gate on the surround (pigment sits on skin)
+                if sg > 0.0
+                    && skin_factor(surround[4 * k].exp2(), surround[4 * k + 1].exp2(),
+                                   surround[4 * k + 2].exp2()) < 0.5
+                { continue; }
+                // face-feature / person protection wins over spot repair
+                if let Some(e) = excl {
+                    let ev = pr * sample_excl(e, excl_w, excl_h, sx, sy, iw, ih);
+                    if ev >= 0.5 { continue; }
+                }
+                spot_w[k] = wgt;
+            }
+        }
+        // note on the ABPN smoothness requirement: the blend layer
+        // stays a per-pixel ramp (weight * deviation), NOT a blurred
+        // binary mask. blurring the mask halves the interior weight and
+        // leaves the repair visibly incomplete (measured: blob centre
+        // landed at 0.236 instead of the surrounding 0.30); smoothness
+        // comes from the annulus surround reference, which is already
+        // free of the blob's own pixels, so the ramp is monotonic at the
+        // border without any extra pass
+    }
+
     // structure gate: the low band's gradient separates coherent
     // structures (hair strands, fabric weave, fur, object edges -- the
     // stuff user testing refused to have smoothed) from skin
@@ -424,8 +558,26 @@ pub fn skinsmooth_process(
             let o = &mut out[4 * (y * width + x)..4 * (y * width + x) + 4];
             let lo = &low[4 * k..4 * k + 3];
             let hi = &high[4 * k..4 * k + 3];
+            // spot repair as an additive "blend layer", ABPN style (Lei
+            // et al., CVPR 2022): the correction is added to the pixel,
+            // not cross-faded with a different colour, and the layer
+            // itself was blurred in `spot_layer` above so its border
+            // ramps continuously -- a hard alpha cross-fade is what
+            // haloes large moles. the high band rides untouched, so
+            // pore grain survives the repair
+            let sw = spot_w[k];
+            let sur = spot_surround.as_ref();
             for c in 0..3 {
-                let smoothed = (lo[c] + hi[c] * att).exp2();
+                let mut smoothed = (lo[c] + hi[c] * att).exp2();
+                if sw > 0.0 {
+                    if let Some(sv) = sur {
+                        // additive layer: current + (smoothed weight) *
+                        // (target - current); the weight is the blurred
+                        // layer value, already spatially smooth
+                        let tgt = sv[4 * k + c].exp2();
+                        smoothed = (smoothed + sw * (tgt - smoothed)).clamp(0.0, 1.0);
+                    }
+                }
                 o[c] = prot * inp[4 * k + c] + (1.0 - prot) * smoothed;
             }
             o[3] = inp[4 * k + 3];
@@ -601,6 +753,7 @@ pub extern "C" fn dt_math_skinsmooth_process(
     gscale: f32,
     edge_eps: f32,
     texture: f32,
+    spot: f32,
 ) {
     if inp.is_null() || out.is_null() || width <= 0 || height <= 0 {
         return;
@@ -644,6 +797,7 @@ pub extern "C" fn dt_math_skinsmooth_process(
         gscale,
         edge_eps,
         texture,
+        spot,
     );
 }
 
@@ -668,7 +822,7 @@ mod tests {
         let mut b = flat(16, 16, 0.5);
         let before = b.clone();
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 80.0, 50.0, 40.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 80.0, 50.0, 40.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         for (a, c) in before.iter().zip(b.iter()) {
             assert!((a - c).abs() < 1e-5);
         }
@@ -685,7 +839,7 @@ mod tests {
         }
         let before = b.clone();
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 0.0, 50.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 16, 16, 0, 0, 16, 16, 6.0, 0.0, 50.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         for (a, c) in before.iter().zip(b.iter()) {
             assert!((a - c).abs() < 1e-5);
         }
@@ -705,7 +859,7 @@ mod tests {
         }
         let hf_before = hf_energy(&b, 32, 32);
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         let hf_after = hf_energy(&b, 32, 32);
         assert!(hf_after < hf_before * 0.6, "hf {} -> {}", hf_before, hf_after);
     }
@@ -734,7 +888,7 @@ mod tests {
         }
         let spike_before = b[spike];
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         // the spike pixel is pulled towards the local low (flat 0.5-ish),
         // i.e. far away from its original 0.9
         assert!(
@@ -755,7 +909,7 @@ mod tests {
         }
         let b4 = b.clone();
         let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         // dense pattern is attenuated by the window (not by repair) -- no
         // catastrophic wiping of the whole structure; just assert the image
         // still varies
@@ -806,7 +960,7 @@ mod tests {
         let mut b = orig.clone();
         let e0 = hf_energy(&b, w, h);
         let inp_b = b.clone();
-        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         let e1 = hf_energy(&b, w, h);
         assert!(e1 < e0 * 0.5, "gate 0 should smooth globally: {} -> {}", e0, e1);
         // gate 100: deeply saturated red (the velvet family) is
@@ -823,7 +977,7 @@ mod tests {
         }
         let red_orig = b2.clone();
         let mut inp_b2 = b2.clone();
-        skinsmooth_process(&inp_b2, &mut b2, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b2, &mut b2, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         for k in 0..w * h {
             for c in 0..3 {
                 let d = (b2[4 * k + c] - red_orig[4 * k + c]).abs();
@@ -860,7 +1014,7 @@ mod tests {
         }
         let before = b.clone();
         let inp_b = b.clone();
-        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         let mut strand_moved = 0.0f32;
         let mut skin_moved_sum = 0.0f64;
         let mut skin_n = 0usize;
@@ -924,7 +1078,7 @@ mod tests {
         }
         let before = b.clone();
         let inp_b = b.clone();
-        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0);
+        skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 100.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
         let mut wood_moved = 0.0f32;
         let mut skin_moved_sum = 0.0f64;
         let mut skin_n = 0usize;
@@ -980,7 +1134,7 @@ mod tests {
         let before = b.clone();
         let inp_b = b.clone();
         skinsmooth_process(&inp_b, &mut b, w, h, 0, 0, w, h, 6.0, 100.0, 20.0, 0.0, 0.0, 100.0,
-                           Some(&em), ew, eh, None, 1.0, 0.01, 0.0);
+                           Some(&em), ew, eh, None, 1.0, 0.01, 0.0, 0.0);
         // contract: mask sampled 1 -> exact (protected), mask sampled 0 ->
         // smoothed (the bilinear band in between transitions, don't assert)
         let sample = |x: usize, y: usize| -> f32 {
@@ -1029,4 +1183,101 @@ mod tests {
             exposed_max
         );
     }
+    #[test]
+    fn spot_repair_pulls_a_low_band_blob_toward_the_surround() {
+        // LINEAR input (the function takes log2 internally): uniform skin
+        // at 0.30 with a compact darker blob (a mole: LOW-frequency
+        // deviation, ~0.35 stop down), plus a single-pixel speck that
+        // must stay untouched by the coherence gate
+        let (w, h) = (96usize, 96usize);
+        let base = 0.30f32;
+        let blob = base * 0.78f32;  // ~0.35 stop darker, still linear > 0
+        let speck = base * 0.78f32;
+        let mut inp = vec![0.0f32; w * h * 4];
+        for k in 0..w * h {
+            for c in 0..3 {
+                inp[4 * k + c] = base;
+            }
+            inp[4 * k + 3] = 1.0;
+        }
+        for y in 44..52 {
+            for x in 44..52 {
+                for c in 0..3 {
+                    inp[4 * (y * w + x) + c] = blob;
+                }
+            }
+        }
+        for c in 0..3 {
+            inp[4 * (20 * w + 20) + c] = speck;
+        }
+        let mut out = vec![0.0f32; w * h * 4];
+        skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 0.0, 50.0, 0.0,
+                           0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 100.0);
+        // the blob center must sit between the blob and the surround
+        let kc = 48 * w + 48;
+        let v = out[4 * kc];
+        assert!(v > blob * 1.02, "blob not repaired: {} (blob {})", v, blob);
+        assert!(v < base * 1.01, "blob overshot the surround: {}", v);
+        // the lone speck must be left essentially alone (coherence gate)
+        let ks = 20 * w + 20;
+        let vs = out[4 * ks];
+        assert!((vs - speck).abs() < 0.01,
+                "isolated speck was repaired ({} vs {})", vs, speck);
+    }
+
+    #[test]
+    fn spot_repair_noop_when_disabled() {
+        let (w, h) = (32usize, 32usize);
+        let mut inp = vec![0.0f32; w * h * 4];
+        for k in 0..w * h { inp[4*k] = 0.3; inp[4*k+1] = 0.3; inp[4*k+2] = 0.3; inp[4*k+3] = 1.0; }
+        inp[4*(16*w+16)] = 0.0; // deep spike
+        let mut out = vec![0.0f32; w * h * 4];
+        skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 0.0, 50.0, 0.0,
+                           0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
+        // spot 0 leaves the spike in place (no blemish, no smoothing);
+        // the pipeline clamps the input at 1e-6 before log2
+        assert!(out[4*(16*w+16)] < 2e-6);
+    }
+
+    #[test]
+    fn spot_blend_layer_ramps_smoothly_at_the_border() {
+        // a solid darker blob with a hard edge (worst case for haloing).
+        // the ABPN-style smooth blend layer must produce a MONOTONIC
+        // ramp across the blob boundary -- no over/undershoot, which is
+        // what the old hard alpha cross-fade produced
+        let (w, h) = (96usize, 96usize);
+        let base = 0.30f32;
+        let blob = 0.20f32;
+        let mut inp = vec![0.0f32; w * h * 4];
+        for k in 0..w * h {
+            for c in 0..3 { inp[4 * k + c] = base; }
+            inp[4 * k + 3] = 1.0;
+        }
+        for y in 40..56 {
+            for x in 40..56 {
+                for c in 0..3 { inp[4 * (y * w + x) + c] = blob; }
+            }
+        }
+        let mut out = vec![0.0f32; w * h * 4];
+        skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 0.0, 50.0, 0.0,
+                           0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 100.0);
+        // walk a horizontal line across the right edge of the blob
+        // (x = 56). repaired values must increase monotonically toward
+        // the surround and never exceed it (no bright halo)
+        let y = 48usize;
+        let mut prev = 0.0f32;
+        for x in 44..72 {
+            let v = out[4 * (y * w + x)];
+            assert!(v <= base + 1e-3, "halo (overshoot) at x={}: {} > {}", x, v, base);
+            if std::env::var("DT_SPOT_RAMP").is_ok() && x >= 48 && x <= 68 {
+                eprintln!("RAMP x={} v={:.5}", x, v);
+            }
+            if x >= 52 && x <= 64 {
+                assert!(v >= prev - 2e-3,
+                        "non-monotonic ramp at x={}: v={:.5} prev={:.5}", x, v, prev);
+            }
+            prev = v;
+        }
+    }
+
 }

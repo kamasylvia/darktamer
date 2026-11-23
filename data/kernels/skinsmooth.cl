@@ -91,7 +91,7 @@ kernel void skinsmooth_blur_v(read_only image2d_t in, write_only image2d_t out,
 // other -- three separable blur chains then give meanI/meanY/meanYY and
 // the mix kernel combines them into the edge-aware low band
 kernel void skinsmooth_prep(read_only image2d_t in, write_only image2d_t logimg,
-                            write_only image2d_t yimg)
+                            write_only image2d_t yimg, write_only image2d_t chromaimg)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -102,6 +102,11 @@ kernel void skinsmooth_prep(read_only image2d_t in, write_only image2d_t logimg,
   lg.w = yy;
   write_imagef(logimg, (int2)(x, y), lg);
   write_imagef(yimg, (int2)(x, y), (float4)(yy * yy));
+  // chroma = log(RGB) - Y: the component that carries redness and
+  // uneven tone; averaged over a wider radius it evens those out
+  float4 ch = lg - (float4)(yy);
+  ch.w = 0.0f;
+  write_imagef(chromaimg, (int2)(x, y), ch);
 }
 
 static inline float atten_window(const float mag, const float t, const float w)
@@ -186,7 +191,7 @@ static inline float4 guided_low(read_only image2d_t in, read_only image2d_t mean
 }
 
 kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
-                           read_only image2d_t meanyy,
+                           read_only image2d_t meanyy, read_only image2d_t chromabig,
                            global const float *excl,
                            write_only image2d_t out,
                            const int iw, const int ih,
@@ -219,6 +224,13 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float cov = fmax(meanyy.x - mean_y * mean_y, 0.0f);
   const float ga = cov / (cov + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
+  // low-band chroma replacement: blend the wide-radius chroma mean
+  // (evens out redness/uneven tone) with the guided small-radius one
+  // (follows lips/brow edges) by the same edge factor
+  float4 cbig = read_imagef(chromabig, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(sx, sy));
+  float4 chroma_guided = lo - (float4)(mean_y);
+  float4 chroma_final = cbig + (chroma_guided - cbig) * ga;
+  lo = (float4)(mean_y) + chroma_final;
   lo.w = i.w;
   float4 hi = li - lo;
 

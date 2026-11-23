@@ -60,6 +60,9 @@
 #include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
+#include "develop/imageop_gui.h"
+#include "dtgtk/expander.h"
+#include "dtgtk/paint.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
@@ -89,6 +92,7 @@ typedef struct dt_iop_skinsmooth_params_t
 typedef struct dt_iop_skinsmooth_gui_data_t
 {
   GtkWidget *radius, *strength, *detail, *blemish, *skingate, *protect, *edge, *texture;
+  GtkWidget *extra_expander;
 } dt_iop_skinsmooth_gui_data_t;
 
 typedef struct dt_iop_skinsmooth_data_t
@@ -580,6 +584,7 @@ void process(dt_iop_module_t *self,
   float *const hmask = malloc(npixels * sizeof(float));
   float *const stat1 = malloc(npixels * 4 * sizeof(float));
   float *const stat2 = malloc(npixels * 4 * sizeof(float));
+  float *const chroma = malloc(npixels * 4 * sizeof(float));
 
   // work in log2 space (proportional contrast): scene-linear skin high
   // band is ~0.001 and smoothing it away is invisible. the color gates
@@ -602,11 +607,14 @@ void process(dt_iop_module_t *self,
       low[4 * k + c] = high[4 * k + c];
       stat1[4 * k + c] = y;
       stat2[4 * k + c] = y * y;
+      chroma[4 * k + c] = high[4 * k + c] - y;
     }
+    chroma[4 * k + 3] = 0.0f;
   }
   dt_box_mean(low, ih, iw, 4, rad, 1);
   dt_box_mean(stat1, ih, iw, 4, rad, 1);
   dt_box_mean(stat2, ih, iw, 4, rad, 1);
+  dt_box_mean(chroma, ih, iw, 4, rad * 3, 1);
   // guided combine: low currently holds meanI, high still holds log(in)
   DT_OMP_FOR()
   for(size_t k = 0; k < npixels; k++)
@@ -614,14 +622,18 @@ void process(dt_iop_module_t *self,
     const float mean_y = stat1[4 * k];
     const float cov = MAX(0.0f, stat2[4 * k] - mean_y * mean_y);
     const float a = cov / (cov + d->edge_eps);
-    const float b_y = 0.0f; // b is per channel below
-    (void)b_y;
+    const float y_here = 0.22f * high[4 * k] + 0.61f * high[4 * k + 1]
+                         + 0.17f * high[4 * k + 2];
     for(int c = 0; c < 3; c++)
     {
       const float mean_ic = low[4 * k + c];
       const float b = mean_ic - a * mean_y;
       const float lg = high[4 * k + c];
-      low[4 * k + c] = a * lg + b;
+      const float low_guided = a * lg + b;
+      const float chroma_guided = low_guided - mean_y;
+      const float chroma_final = chroma[4 * k + c]
+                                 + (chroma_guided - chroma[4 * k + c]) * a;
+      low[4 * k + c] = mean_y + chroma_final;
       high[4 * k + c] = lg - low[4 * k + c];
     }
   }
@@ -640,6 +652,7 @@ void process(dt_iop_module_t *self,
             d->texture, excl, ew, eh, gscale);
 
   free(hmask);
+  free(chroma);
   free(stat2);
   free(stat1);
   free(high);
@@ -661,6 +674,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   cl_mem dev_high = NULL;
   cl_mem dev_log = NULL;
   cl_mem dev_log2 = NULL;
+  cl_mem dev_chroma = NULL;
   cl_mem dev_m = NULL;
   cl_mem dev_excl = NULL;
 
@@ -755,6 +769,8 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   if(dev_log == NULL) goto error;
   dev_log2 = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
   if(dev_log2 == NULL) goto error;
+  dev_chroma = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
+  if(dev_chroma == NULL) goto error;
   dev_m = dt_opencl_copy_host_to_device_constant(devid, mat_size, mat);
   if(dev_m == NULL) goto error;
 
@@ -768,7 +784,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   sizes[0] = ROUNDUPDWD(iw, devid); sizes[1] = ROUNDUPDHT(ih, devid);
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_prep,
     iw, ih,
-    CLARG(dev_in), CLARG(dev_log), CLARG(dev_log2));
+    CLARG(dev_in), CLARG(dev_log), CLARG(dev_log2), CLARG(dev_chroma));
   if(err != CL_SUCCESS) goto error;
 
   local[0] = hblocksize; local[1] = 1;
@@ -796,13 +812,32 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
   if(err != CL_SUCCESS) goto error;
 
+  // wide-radius chroma mean for the low-band chroma replacement:
+  // three more h+v iterations of the SAME radius on the chroma buffer
+  // (repeated box passes widen the kernel the same way the iterated
+  // box mean does), ping-ponging dev_chroma against dev_log, whose
+  // contents are consumed by then
+  for(int pass = 0; pass < 3; pass++)
+  {
+    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
+      CLARG(dev_chroma), CLARG(dev_log),
+      CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+      CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
+      CLARG(dev_log), CLARG(dev_chroma),
+      CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
+      CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
+    if(err != CL_SUCCESS) goto error;
+  }
+
   // mix: hi = in - low computed in the kernel; the blurred band lives in
   // dev_high after the v pass; blemish detection and the mix are fused in
   // that one pass (the repair window is small, R=4). the kernel covers
   // the roi_out rectangle and samples the input at the offset inside it
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_mix,
     width, height,
-    CLARG(dev_in), CLARG(dev_low), CLARG(dev_high), CLARG(dev_excl), CLARG(dev_out),
+    CLARG(dev_in), CLARG(dev_low), CLARG(dev_high), CLARG(dev_chroma), CLARG(dev_excl), CLARG(dev_out),
     CLARG(iw), CLARG(ih), CLARG(ox), CLARG(oy), CLARG(width), CLARG(height),
     CLARG(strength), CLARG(t), CLARG(w),
     CLARG(blemish), CLARG(skingate), CLARG(protect),
@@ -814,6 +849,7 @@ error:
   dt_opencl_release_mem_object(dev_m);
   dt_opencl_release_mem_object(dev_log2);
   dt_opencl_release_mem_object(dev_log);
+  dt_opencl_release_mem_object(dev_chroma);
   dt_opencl_release_mem_object(dev_high);
   dt_opencl_release_mem_object(dev_low);
   free(mat);
@@ -919,6 +955,25 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->texture, _("add part of the skin-gated high band back on top of "
                                             "the smoothing so strongly smoothed skin keeps its "
                                             "pore grain; 0 keeps the plain separation mix"));
+
+  // the pixel-cake philosophy: three sliders up front, the calibration
+  // knobs collapsed into a folded advanced section
+  GtkWidget *advanced = dt_gui_vbox(NULL);
+  const GtkWidget *advanced_widgets[] = { g->radius,     g->detail, g->skingate,
+                                          g->protect,    g->edge };
+  for(guint i = 0; i < G_N_ELEMENTS(advanced_widgets); i++)
+  {
+    GtkWidget *w = (GtkWidget *)advanced_widgets[i];
+    g_object_ref(w);
+    GtkContainer *parent = GTK_CONTAINER(gtk_widget_get_parent(w));
+    gtk_container_remove(parent, w);
+    gtk_container_add(GTK_CONTAINER(advanced), w);
+    g_object_unref(w);
+  }
+  g->extra_expander = dtgtk_expander_new(
+      dt_gui_hbox(dt_ui_section_label_new(C_("section", "advanced"))), advanced);
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(g->extra_expander), FALSE);
+  dt_gui_box_add(self->widget, g->extra_expander);
 }
 
 // clang-format off

@@ -275,6 +275,24 @@ pub fn skinsmooth_process(
     box_mean_4ch(&mut mean_i, iw, ih, rad, 1);
     box_mean_4ch(&mut stat1, iw, ih, rad, 1);
     box_mean_4ch(&mut stat2, iw, ih, rad, 1);
+
+    // chroma/luma split of the low band: redness and uneven tone are
+    // LOW-frequency chroma excursions -- they survive in meanI however
+    // large the smoothing radius gets, because the mean still contains
+    // them. Averaging the chroma component (log ratio to Y) over 3x the
+    // radius evens them out while the luminance component keeps the
+    // facial shading intact.
+    let rad_big = (rad * 3).max(rad);
+    let mut chroma = lin.clone();
+    for k in 0..np {
+        let y = 0.22 * lin[4 * k] + 0.61 * lin[4 * k + 1] + 0.17 * lin[4 * k + 2];
+        for c in 0..3 {
+            chroma[4 * k + c] = lin[4 * k + c] - y;
+        }
+        chroma[4 * k + 3] = lin[4 * k + 3];
+    }
+    box_mean_4ch(&mut chroma, iw, ih, rad_big, 1);
+
     let mut low = vec![0.0f32; np * 4];
     for k in 0..np {
         let mean_y = stat1[4 * k];
@@ -291,10 +309,15 @@ pub fn skinsmooth_process(
         let cov_sig = (cov - noise_floor).max(0.0);
         let a = cov_sig / (cov_sig + edge_eps);
         for c in 0..3 {
-            // b_c = meanI_c - a * meanY: keeps the low band's chroma
-            // (color blemishes live there) while a rides the Y guidance
+            // guided small-radius chroma (follows lips/brow chroma edges
+            // through the a factor) vs the wide-radius chroma mean that
+            // evens out redness: the edge factor blends the two, so
+            // chroma edges stay put and flat skin evens out fully
             let b = mean_i[4 * k + c] - a * mean_y;
-            low[4 * k + c] = a * lin[4 * k + c] + b;
+            let low_guided = a * lin[4 * k + c] + b;
+            let chroma_guided = low_guided - mean_y;
+            let chroma_final = chroma[4 * k + c] + (chroma_guided - chroma[4 * k + c]) * a;
+            low[4 * k + c] = mean_y + chroma_final;
         }
         low[4 * k + 3] = lin[4 * k + 3];
     }

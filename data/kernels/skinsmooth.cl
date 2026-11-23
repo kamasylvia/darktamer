@@ -183,7 +183,7 @@ static inline float4 guided_low(read_only image2d_t in, read_only image2d_t mean
   float4 mi = read_imagef(meaniy, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(px, py));
   float4 myy = read_imagef(meanyy, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(px, py));
   const float mean_y = mi.w;
-  const float cov = fmax(meanyy.x - mean_y * mean_y, 0.0f);
+  const float cov = fmax(myy.x - mean_y * mean_y, 0.0f);
   const float ga = cov / (cov + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
   lo.w = v.w;
@@ -221,7 +221,7 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   float4 mi = read_imagef(meaniy, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(sx, sy));
   float4 myy = read_imagef(meanyy, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(sx, sy));
   const float mean_y = mi.w;
-  const float cov = fmax(meanyy.x - mean_y * mean_y, 0.0f);
+  const float cov = fmax(myy.x - mean_y * mean_y, 0.0f);
   const float ga = cov / (cov + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
   // low-band chroma replacement: blend the wide-radius chroma mean

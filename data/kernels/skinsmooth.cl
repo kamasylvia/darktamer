@@ -303,7 +303,7 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   // boost bands (under-eye / nasolabial, Ali's inverted mask2): the
   // attenuation runs STRONGER there -- infraorbital texture is what
   // users call "tired eyes" and the detail threshold keeps it otherwise
-  const float boostv = boostbuf ? excl_sample(boostbuf, emw, emh,
+  const float boostv = (boostbuf && emw > 1 && emh > 1) ? excl_sample(boostbuf, emw, emh,
                                               ((float)sx + 0.5f) / iw,
                                               ((float)sy + 0.5f) / ih)
                                 : 0.0f;
@@ -398,5 +398,6 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float pv = protect * exclv;
   float4 o = pv * i + (1.0f - pv) * sm;
   o.w = i.w;
+
   write_imagef(out, (int2)(x, y), o);
 }

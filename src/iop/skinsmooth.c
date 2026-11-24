@@ -887,16 +887,16 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     if(err != CL_SUCCESS) goto error;
   }
 
-  // frame-level gradient scale for the structure gate: the gate must be
-  // relative to the frame's own statistics (an absolute band cannot serve
-  // a preview and a 24 MP render). The prepared log band is on the device,
-  // so read it back once; the queue must be synchronised first or the
-  // read returns pre-prep contents.
+  // frame-level gradient scale for the structure gate. It must be measured
+  // on the SAME band the rust core measures it on -- the box-blurred low
+  // band, not the raw prepared log image. Reading dev_log (unsmoothed) gave
+  // a reference far above the CPU's, so soft_band(gmag, 2*gm_ref, 5*gm_ref)
+  // stayed near 1 and the GPU leg smoothed 1.65x more than the CPU.
   float gm_ref = 1.0f * gscale;
   {
     float *host_log = malloc((size_t)iw * (size_t)ih * 4 * sizeof(float));
     if(host_log && dt_opencl_finish_sync_pipe(devid, piece->pipe->type) == CL_SUCCESS
-       && dt_opencl_copy_image_to_host(devid, host_log, dev_log, iw, ih,
+       && dt_opencl_copy_image_to_host(devid, host_log, dev_low, iw, ih,
                                        sizeof(float) * 4) == CL_SUCCESS)
     {
       // MEDIAN, not mean: the rust core uses the median of the sampled

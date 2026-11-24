@@ -617,7 +617,7 @@ pub fn skinsmooth_process(
             };
             // boost bands (under-eye / nasolabial): attenuation budget
             // multiplied UP there -- shares the exclusion-mask dims
-            let boostv = if boost.is_some() && excl_w > 1 && excl_h > 1 {
+            let boostv: f32 = if boost.is_some() && excl_w > 1 && excl_h > 1 {
                 sample_excl(boost.unwrap(), excl_w, excl_h, sx, sy, iw, ih)
             } else {
                 0.0
@@ -664,7 +664,7 @@ pub fn skinsmooth_process(
                 }
                 o[c] = prot * inp[4 * k + c] + (1.0 - prot) * smoothed;
             }
-            o[3] = inp[4 * k + 3];
+
         }
     }
 }

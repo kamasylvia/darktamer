@@ -740,8 +740,15 @@ static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mas
   {
     // lash band: ABOVE the contour toward the brow in image space, i.e.
     // SMALLER raster rows (cy is already in flipped row space)
-    _splat_disc(mask, mw, mh, cx, cy, 0.80f * diag);
-    _splat_disc(mask, mw, mh, cx, cy - 0.45f * hh * mh, 0.70f * diag);
+    // protective halo. The eye contour itself only covers lids and the
+    // eyeball; user testing showed the smoothing still softened the skin
+    // immediately around them ("eyes not protected enough"), and the
+    // under-eye boost band deliberately reaches 0.038 of the frame height
+    // below the contour -- so the protection has to extend at least that
+    // far or the two features fight each other. 1.05x the contour
+    // diagonal as a halo, plus the lash band above.
+    _splat_disc(mask, mw, mh, cx, cy, 1.05f * diag);
+    _splat_disc(mask, mw, mh, cx, cy - 0.45f * hh * mh, 0.85f * diag);
   }
 }
 

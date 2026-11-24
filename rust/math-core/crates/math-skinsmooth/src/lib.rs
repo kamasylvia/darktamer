@@ -353,7 +353,8 @@ pub fn skinsmooth_process(
                        blem, skingate, med_r, excl, excl_w, excl_h,
                        (protect / 100.0).clamp(0.0, 1.0));
         let mut low_mut = low.clone();
-        blemish_repair(&mut high, &mut low_mut, &hmask, iw, ih, med_r);
+        blemish_repair(&mut high, &mut low_mut, &hmask, iw, ih, med_r,
+                       excl, excl_w, excl_h, (protect / 100.0).clamp(0.0, 1.0));
         low = low_mut;
     }
 
@@ -833,8 +834,23 @@ fn blemish_detect(
     }
 }
 
+/// True when the sample at (x, y) is inside the skin domain (or when no
+/// domain mask is available). Used by the blemish repair so it never
+/// averages across a garment edge.
+#[inline]
+fn sample_excl_ok(excl: Option<&[f32]>, excl_w: usize, excl_h: usize,
+                  x: usize, y: usize, width: usize, height: usize, pr: f32) -> bool {
+    match excl {
+        Some(e) if excl_w > 1 && excl_h > 1 => {
+            pr * sample_excl(e, excl_w, excl_h, x, y, width, height) < 0.5
+        }
+        _ => true,
+    }
+}
+
 fn blemish_repair(high: &mut [f32], low: &mut [f32], hmask: &[f32],
-                  width: usize, height: usize, r: i64) {
+                  width: usize, height: usize, r: i64,
+                  excl: Option<&[f32]>, excl_w: usize, excl_h: usize, pr: f32) {
     // Ring-based fill. The old version took the median of the healthy
     // samples INSIDE a window of radius `r`; once the blemish is as wide
     // as that window the sample set is empty and the repair silently does
@@ -852,6 +868,19 @@ fn blemish_repair(high: &mut [f32], low: &mut [f32], hmask: &[f32],
             if hmask[k] > 0.5 {
                 continue;
             }
+            // the skin-domain mask governs this pass as well: a blemish
+            // repair that samples across a garment edge drags its colour
+            // onto the skin (and vice versa), which is exactly the streak
+            // seen along the collar at 100% zoom
+            let here_prot = match excl {
+                Some(e) if excl_w > 1 && excl_h > 1 => {
+                    pr * sample_excl(e, excl_w, excl_h, x as usize, y as usize, width, height)
+                }
+                _ => 0.0,
+            };
+            if here_prot >= 0.5 {
+                continue;
+            }
             let mut vals: Vec<f32> = Vec::new();
             let mut rad = r;
             while rad <= max_r {
@@ -861,7 +890,8 @@ fn blemish_repair(high: &mut [f32], low: &mut [f32], hmask: &[f32],
                 for yy in y0..=y1 {
                     for xx in x0..=x1 {
                         let kk = yy * width + xx;
-                        if hmask[kk] > 0.5 {
+                        if hmask[kk] > 0.5 && sample_excl_ok(excl, excl_w, excl_h,
+                                                           xx, yy, width, height, pr) {
                             vals.push(orig_low[kk * 4]);
                         }
                     }
@@ -881,7 +911,8 @@ fn blemish_repair(high: &mut [f32], low: &mut [f32], hmask: &[f32],
                 for yy in y0..=y1 {
                     for xx in x0..=x1 {
                         let kk = yy * width + xx;
-                        if hmask[kk] > 0.5 {
+                        if hmask[kk] > 0.5 && sample_excl_ok(excl, excl_w, excl_h,
+                                                           xx, yy, width, height, pr) {
                             vals.push(orig_low[kk * 4 + c]);
                         }
                     }

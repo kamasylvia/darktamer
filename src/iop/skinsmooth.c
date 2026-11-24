@@ -85,7 +85,7 @@ typedef struct dt_iop_skinsmooth_params_t
   float blemish;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 40.0 $DESCRIPTION: "blemish repair"
   float skingate;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "skin tone gate"
   float protect;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "face feature protect"
-  float edge;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0 $DESCRIPTION: "edge preserve"
+  float edge;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "edge preserve"
   float texture;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "texture restore"
   float spot;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "spot removal"
 } dt_iop_skinsmooth_params_t;
@@ -204,8 +204,21 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   dt_iop_skinsmooth_data_t *d = piece->data;
 
   const int rad = (int)ceilf(d->radius * roi_in->scale / piece->iscale);
-  const float sigma = sqrtf((rad * (rad + 1) * BOX_ITERATIONS + 2) / 3.0f);
-  const int wdh = ceilf(3.0f * sigma);
+
+  // OVERLAP must cover the LARGEST neighbourhood any pass reads, not just
+  // the guided blur. This module reaches much further than `rad`:
+  //   - wide chroma box: rad*3
+  //   - blemish repair ring: up to med_r*6 (30 px at the default radius)
+  //   - pigment spot: ref_rad*3 = det_rad*12 (144 px at 12 px detection)
+  // With overlap = wdh (~20) the spot pass read past the tile buffer and
+  // the result showed seams at tile boundaries, worst in preview where
+  // tiles are smallest -- that is the "tearing while zooming" report.
+  // The constant below mirrors the spot pass's own scale.
+  const int gscale_t = MAX(1, (int)ceilf(roi_in->scale / piece->iscale));
+  const int det_rad = MAX(2, (int)roundf(12.0f * (float)gscale_t));
+  const int spot_reach = MAX(8, det_rad * 4) * 3;   // ref_rad * 3
+  const int blemish_reach = MAX(24, (1 + (2 * rad) / 3) * 6);
+  const int wdh = MAX(MAX(rad * 3, spot_reach), blemish_reach);
 
   tiling->factor = 2.5f;               // in + out + low + high
   tiling->factor_cl = 3.5f;            // in + out + tmp(low) + hi

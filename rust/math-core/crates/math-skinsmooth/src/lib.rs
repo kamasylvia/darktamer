@@ -808,15 +808,44 @@ fn blemish_detect(
             // the pixel against the mean of its probe window, and a real
             // pimple is as wide as that window, so the measured contrast
             // was 1.00-1.11 and the test could never pass.
-            let gate = 0.008f32 + (1.0 - blemish) * 0.192f32; // 100% -> 0.008
+            // ABSOLUTE floor, calibrated on a real portrait: the mean
+            // high-band magnitude over skin is 0.51, so a floor of 0.008
+            // marked 14.8% of the frame (63179 of 426400 px) -- the
+            // detector was describing ordinary skin texture, and no
+            // individual blemish could stand out from that. A real
+            // pimple measures 0.47-1.5 above a 0.05 skin baseline, so the
+            // floor belongs well above the skin mean, not near zero.
+            // slider 0..100 maps 0.60 (almost nothing) .. 0.15 (aggressive)
+            // slider 0..100 maps 0.35 .. 0.05: a 12% contrast blemish
+            // measures 0.11 in log2 after the box pass, so the floor has
+            // to sit below that or nothing real ever qualifies. The high
+            // end (0.05) still excludes the 0.02-level skin noise.
+            let gate = 0.35f32 - blemish * 0.30f32;
             // RELATIVE prominence: the pixel must stand out from its
             // neighbourhood. `contrast = m/mean` fails when the blemish
             // fills the window (measured 1.00-1.11), so compare against
             // the window MINIMUM instead: a blemish on quiet skin towers
             // over the darkest neighbour, while flat skin sits at its own
             // noise level and the ratio stays near 1.
-            let prominence = m / (mn + 1e-6);
-            if m >= gate && isolation >= 0.45 && prominence >= 2.5 {
+            // The prominence test used to be m / neighbourhood-MIN, which
+            // is meaningless on real skin: the minimum over a 11 px window
+            // is near zero almost everywhere, so the ratio clears any
+            // threshold and marked 14% of the frame. What separates a
+            // pimple is that it stands far above the LOCAL MEDIAN, which
+            // is what `mean` gives once the window is wider than the
+            // blemish. Require both an absolute floor and a clear margin
+            // over that median.
+            // Two regimes, one test:
+            //  - a SMALL blemish stands well above the window median, so
+            //    `m / mean` is high;
+            //  - a LARGE blemish fills the window, so `m / mean` tends to
+            //    1 and only its absolute magnitude distinguishes it.
+            // Accept either, but for the second case demand a much higher
+            // absolute level (a large blob must genuinely be bright).
+            let above_median = m / (mean + 1e-6);
+            let small_and_bright = above_median >= 2.2 && m >= gate;
+            let large_and_very_bright = m >= 1.2 * gate && above_median >= 1.15;
+            if small_and_bright || large_and_very_bright {
                 if sg > 0.0 {
                     // chroma ratios are linear-space quantities: undo the log
                     let skin_allow = 1.0

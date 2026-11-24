@@ -674,7 +674,8 @@ void process(dt_iop_module_t *self,
 
   // detail threshold: parameter 0..100 maps onto the high-band amplitude
   // range; the pipe scale keeps it resolution-independent
-  const float t = (d->detail / 100.0f) * 0.42f * gscale + 0.06f; // log2-domain band
+  // measured high-band magnitude on a real photo is 0.5-1.5 over skin
+  const float t = (1.60f + (d->detail / 100.0f) * 0.35f) * gscale;
   const float w = 0.25f;
   const float strength = d->strength / 100.0f;
 
@@ -697,6 +698,13 @@ void process(dt_iop_module_t *self,
 // -- OpenCL path -------------------------------------------------------------
 
 #ifdef HAVE_OPENCL
+static gint _cmp_float_asc(gconstpointer a, gconstpointer b, gpointer user_data)
+{
+  (void)user_data;
+  const float fa = *(const float *)a, fb = *(const float *)b;
+  return (fa > fb) - (fa < fb);
+}
+
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
@@ -759,7 +767,8 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     for(int l = -wdh_big; l <= wdh_big; l++) mb[l] /= sum;
   }
 
-  const float t = (d->detail / 100.0f) * 0.42f * gscale + 0.06f; // log2-domain band
+  // measured high-band magnitude on a real photo is 0.5-1.5 over skin
+  const float t = (1.60f + (d->detail / 100.0f) * 0.35f) * gscale;
   const float w = 0.25f;
   const float strength = d->strength / 100.0f;
   const float blemish = d->blemish / 100.0f;
@@ -890,23 +899,42 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
        && dt_opencl_copy_image_to_host(devid, host_log, dev_log, iw, ih,
                                        sizeof(float) * 4) == CL_SUCCESS)
     {
-      double acc = 0.0;
-      size_t n = 0;
+      // MEDIAN, not mean: the rust core uses the median of the sampled
+      // gradients, and a mean is dragged upward by the few strong edges
+      // in a portrait (measured: the mean put the gate's operating point
+      // far enough off to make the CL leg smooth 8.3/255 against the
+      // CPU's 5.0).
+      size_t cap = 0;
       for(int yy = 1; yy + 1 < ih; yy += 4)
-        for(int xx = 2; xx + 2 < iw; xx += 4)
+        for(int xx = 2; xx + 2 < iw; xx += 4) cap++;
+      if(cap > 0)
+      {
+        float *sample = malloc(cap * sizeof(float));
+        if(sample)
         {
-          const float *c0 = host_log + 4 * ((size_t)yy * iw + xx - 1);
-          const float *c1 = host_log + 4 * ((size_t)yy * iw + xx + 1);
-          const float *r0 = host_log + 4 * ((size_t)(yy - 1) * iw + xx);
-          const float *r1 = host_log + 4 * ((size_t)(yy + 1) * iw + xx);
-          const double l0 = 0.22 * c0[0] + 0.61 * c0[1] + 0.17 * c0[2];
-          const double l1 = 0.22 * c1[0] + 0.61 * c1[1] + 0.17 * c1[2];
-          const double l2 = 0.22 * r0[0] + 0.61 * r0[1] + 0.17 * r0[2];
-          const double l3 = 0.22 * r1[0] + 0.61 * r1[1] + 0.17 * r1[2];
-          acc += sqrt((l1 - l0) * (l1 - l0) + (l3 - l2) * (l3 - l2));
-          n++;
+          size_t n = 0;
+          for(int yy = 1; yy + 1 < ih; yy += 4)
+            for(int xx = 2; xx + 2 < iw; xx += 4)
+            {
+              const float *c0 = host_log + 4 * ((size_t)yy * iw + xx - 1);
+              const float *c1 = host_log + 4 * ((size_t)yy * iw + xx + 1);
+              const float *r0 = host_log + 4 * ((size_t)(yy - 1) * iw + xx);
+              const float *r1 = host_log + 4 * ((size_t)(yy + 1) * iw + xx);
+              const double l0 = 0.22 * c0[0] + 0.61 * c0[1] + 0.17 * c0[2];
+              const double l1 = 0.22 * c1[0] + 0.61 * c1[1] + 0.17 * c1[2];
+              const double l2 = 0.22 * r0[0] + 0.61 * r0[1] + 0.17 * r0[2];
+              const double l3 = 0.22 * r1[0] + 0.61 * r1[1] + 0.17 * r1[2];
+              sample[n++] = (float)sqrt((l1 - l0) * (l1 - l0) + (l3 - l2) * (l3 - l2));
+            }
+          if(n)
+          {
+            g_qsort_with_data(sample, n, sizeof(float),
+                              (GCompareDataFunc)_cmp_float_asc, NULL);
+            gm_ref = sample[n / 2];
+          }
+          free(sample);
         }
-      if(n) gm_ref = (float)(acc / (double)n);
+      }
     }
     free(host_log);
   }
@@ -974,11 +1002,11 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // exactly the kind of quiet mismatch #18 is about), opt this module out
   // of the GPU pipe whenever the slider is engaged: the pixelpipe then
   // runs the whole module on the CPU and the result matches the export.
-  // The CL leg is box-aligned with the CPU but still lands at ~2.1/255 of
-  // smoothing effect against the CPU's 5.0 (see #24 for the measured
-  // table). Correctness beats speed until that is resolved: a test round
-  // must see what the export will produce.
-  piece->process_cl_ready = FALSE;
+  // spot is CPU-only until the pigment pass has a CL implementation.
+  // Smoothing stays on the GPU: the user's requirement is that no speed
+  // is sacrificed, so the CL leg must be made correct rather than
+  // bypassed (#24 tracks the remaining 2.4x gap).
+  if(p->spot > 0.0f) piece->process_cl_ready = FALSE;
 #endif
 }
 

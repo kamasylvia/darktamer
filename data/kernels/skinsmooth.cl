@@ -238,7 +238,7 @@ static inline float4 guided_low(read_only image2d_t in, read_only image2d_t mean
   // as if it were an edge (the "only lit skin smooths" report) --
   // subtract the same coarse shot/read prior as the rust core
   const float y_lin = clamp(exp2(mean_y), 0.0f, 1.0f);
-  const float noise_floor = 0.004f + 0.03f * (1.0f - y_lin) * (1.0f - y_lin);
+  const float noise_floor = 0.02f + 0.25f * (1.0f - y_lin) * (1.0f - y_lin);
   const float cov_sig = fmax(cov - noise_floor, 0.0f);
   const float ga = cov_sig / (cov_sig + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
@@ -281,7 +281,7 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float cov = fmax(myy.x - mean_y * mean_y, 0.0f);
   // shadow noise floor, same as the rust core / guided_low helper
   const float y_lin = clamp(exp2(mean_y), 0.0f, 1.0f);
-  const float noise_floor = 0.004f + 0.03f * (1.0f - y_lin) * (1.0f - y_lin);
+  const float noise_floor = 0.02f + 0.25f * (1.0f - y_lin) * (1.0f - y_lin);
   const float cov_sig = fmax(cov - noise_floor, 0.0f);
   const float ga = cov_sig / (cov_sig + edge_eps);
   float4 lo = ga * li + (mi - ga * (float4)(mean_y));
@@ -329,7 +329,7 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
         const float nmy = nmi.w;
         const float ncov = fmax(nmyy.x - nmy * nmy, 0.0f);
         const float ny_lin = clamp(exp2(nmy), 0.0f, 1.0f);
-        const float nfloor = 0.004f + 0.03f * (1.0f - ny_lin) * (1.0f - ny_lin);
+        const float nfloor = 0.02f + 0.25f * (1.0f - ny_lin) * (1.0f - ny_lin);
         const float ncov_sig = fmax(ncov - nfloor, 0.0f);
         const float na = ncov_sig / (ncov_sig + edge_eps);
         float4 nlo = na * nli + (nmi - na * (float4)(nmy));

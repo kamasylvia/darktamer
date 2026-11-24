@@ -123,6 +123,8 @@ typedef struct dt_iop_skinsmooth_global_data_t
   int kernel_skinsmooth_blur_v;
   int kernel_skinsmooth_prep;
   int kernel_skinsmooth_mix;
+  int kernel_skinsmooth_box_h;
+  int kernel_skinsmooth_box_v;
 } dt_iop_skinsmooth_global_data_t;
 
 const char *name()
@@ -818,22 +820,6 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     }
   }
 
-  int hblocksize;
-  dt_opencl_local_buffer_t hlocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 2 * wdh, .xfactor = 1, .yoffset = 0, .yfactor = 1,
-                                  .cellsize = sizeof(float) * 4, .overhead = 0,
-                                  .sizex = 1 << 16, .sizey = 1 };
-  hblocksize = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_h, &hlocopt)
-                 == CL_SUCCESS ? hlocopt.sizex : 1;
-
-  int vblocksize;
-  dt_opencl_local_buffer_t vlocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 1, .xfactor = 1, .yoffset = 2 * wdh, .yfactor = 1,
-                                  .cellsize = sizeof(float) * 4, .overhead = 0,
-                                  .sizex = 1, .sizey = 1 << 16 };
-  vblocksize = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_v, &vlocopt)
-                 == CL_SUCCESS ? vlocopt.sizey : 1;
-
   dev_low = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
   if(dev_low == NULL) goto error;
   dev_high = dt_opencl_alloc_device(devid, iw, ih, sizeof(float) * 4);
@@ -858,98 +844,73 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   // separable blur chains then give meanI (dev_low.rgb), meanY
   // (dev_low.w) and meanY*meanY (dev_high.r) -- the mix kernel combines
   // them into a = cov/(cov+eps) and low = a*log(in) + meanI - a*meanY
-  // work-group sizes, not the device roundup: the local size must
-  // divide the global size exactly or the driver rejects the launch
-  // with CL_INVALID_WORK_GROUP_SIZE (measured on Apple M4: skinsmooth
-  // silently fell back to the CPU leg on every run until this was
-  // fixed -- the CL code had never actually executed there)
-  size_t sizes[2], local[2];
-  sizes[0] = ROUNDUP(iw, hblocksize); sizes[1] = ih;
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_prep,
     iw, ih,
     CLARG(dev_in), CLARG(dev_log), CLARG(dev_log2), CLARG(dev_chroma));
   if(err != CL_SUCCESS) goto error;
 
-  local[0] = hblocksize; local[1] = 1;
-  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
-    CLARG(dev_log), CLARG(dev_low),
-    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-    CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
+  // Guided statistics with the SAME box mean the rust core runs: `rad`
+  // for meanI / meanY / meanYY and 3*rad for the wide chroma. The old
+  // Gaussian chain was a different filter, its covariance never matched
+  // the CPU, `mag` came out 2-7x too large and `atten_window` classified
+  // every pixel as an edge -- the GPU leg smoothed nothing (#24).
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_box_h, iw, ih,
+    CLARG(dev_log), CLARG(dev_vtmp), CLARG(rad), CLARG(iw), CLARG(ih));
   if(err != CL_SUCCESS) goto error;
-  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
-    CLARG(dev_log2), CLARG(dev_high),
-    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-    CLARG(hblocksize), CLLOCAL((hblocksize + 2 * wdh) * sizeof(float)));
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_box_v, iw, ih,
+    CLARG(dev_vtmp), CLARG(dev_low), CLARG(rad), CLARG(iw), CLARG(ih));
   if(err != CL_SUCCESS) goto error;
 
-  sizes[0] = iw; sizes[1] = ROUNDUP(ih, vblocksize);
-  local[0] = 1; local[1] = vblocksize;
-  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
-    CLARG(dev_low), CLARG(dev_vtmp),
-    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-    CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_box_h, iw, ih,
+    CLARG(dev_log2), CLARG(dev_vtmp), CLARG(rad), CLARG(iw), CLARG(ih));
   if(err != CL_SUCCESS) goto error;
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_box_v, iw, ih,
+    CLARG(dev_vtmp), CLARG(dev_high), CLARG(rad), CLARG(iw), CLARG(ih));
+  if(err != CL_SUCCESS) goto error;
+
   {
-    const size_t src_o[3] = { 0, 0, 0 }, dst_o[3] = { 0, 0, 0 };
-    const size_t region[3] = { (size_t)iw, (size_t)ih, 1 };
-    err = dt_opencl_enqueue_copy_image(devid, dev_vtmp, dev_low, src_o, dst_o, region);
+    const int rad_big_c = MAX(1, (int)ceilf((float)rad * 3.0f));
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_box_h, iw, ih,
+      CLARG(dev_chroma), CLARG(dev_vtmp), CLARG(rad_big_c), CLARG(iw), CLARG(ih));
     if(err != CL_SUCCESS) goto error;
-  }
-  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
-    CLARG(dev_high), CLARG(dev_vtmp),
-    CLARG(dev_m), CLARG(wdh), CLARG(iw), CLARG(ih),
-    CLARG(vblocksize), CLLOCAL((vblocksize + 2 * wdh) * sizeof(float)));
-  if(err != CL_SUCCESS) goto error;
-  {
-    const size_t src_o[3] = { 0, 0, 0 }, dst_o[3] = { 0, 0, 0 };
-    const size_t region[3] = { (size_t)iw, (size_t)ih, 1 };
-    err = dt_opencl_enqueue_copy_image(devid, dev_vtmp, dev_high, src_o, dst_o, region);
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_skinsmooth_box_v, iw, ih,
+      CLARG(dev_vtmp), CLARG(dev_chroma), CLARG(rad_big_c), CLARG(iw), CLARG(ih));
     if(err != CL_SUCCESS) goto error;
   }
 
-  // wide-radius chroma mean for the low-band chroma replacement, with
-  // its own weight table so it matches the CPU's single rad*3 box mean
-  // exactly (the old three-passes-at-1x approach had a different sigma
-  // and drove a 20/255 drift between the legs)
-  if(mat_big != NULL)
+  // frame-level gradient scale for the structure gate: the gate must be
+  // relative to the frame's own statistics (an absolute band cannot serve
+  // a preview and a 24 MP render). The prepared log band is on the device,
+  // so read it back once; the queue must be synchronised first or the
+  // read returns pre-prep contents.
+  float gm_ref = 1.0f * gscale;
   {
-    cl_mem dev_m_big = dt_opencl_copy_host_to_device_constant(devid, mat_size_big, mat_big);
-    if(dev_m_big != NULL)
+    float *host_log = malloc((size_t)iw * (size_t)ih * 4 * sizeof(float));
+    if(host_log && dt_opencl_finish_sync_pipe(devid, piece->pipe->type) == CL_SUCCESS
+       && dt_opencl_copy_image_to_host(devid, host_log, dev_log, iw, ih,
+                                       sizeof(float) * 4) == CL_SUCCESS)
     {
-      int hblocksize_big;
-      dt_opencl_local_buffer_t hloc_big
-        = (dt_opencl_local_buffer_t){ .xoffset = 2 * wdh_big, .xfactor = 1, .yoffset = 0,
-                                      .yfactor = 1, .cellsize = sizeof(float) * 4,
-                                      .overhead = 0, .sizex = 1 << 16, .sizey = 1 };
-      hblocksize_big = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_h, &hloc_big)
-                         == CL_SUCCESS ? hloc_big.sizex : 1;
-      int vblocksize_big;
-      dt_opencl_local_buffer_t vloc_big
-        = (dt_opencl_local_buffer_t){ .xoffset = 1, .xfactor = 1, .yoffset = 2 * wdh_big,
-                                      .yfactor = 1, .cellsize = sizeof(float) * 4,
-                                      .overhead = 0, .sizex = 1, .sizey = 1 << 16 };
-      vblocksize_big = dt_opencl_local_buffer_opt(devid, gd->kernel_skinsmooth_blur_v, &vloc_big)
-                         == CL_SUCCESS ? vloc_big.sizey : 1;
-
-      sizes[0] = ROUNDUP(iw, hblocksize_big); sizes[1] = ih;
-      local[0] = hblocksize_big; local[1] = 1;
-      err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_h, sizes, local,
-        CLARG(dev_chroma), CLARG(dev_log),
-        CLARG(dev_m_big), CLARG(wdh_big), CLARG(iw), CLARG(ih),
-        CLARG(hblocksize_big), CLLOCAL((hblocksize_big + 2 * wdh_big) * sizeof(float)));
-      if(err == CL_SUCCESS)
-      {
-        sizes[0] = iw; sizes[1] = ROUNDUP(ih, vblocksize_big);
-        local[0] = 1; local[1] = vblocksize_big;
-        err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_skinsmooth_blur_v, sizes, local,
-          CLARG(dev_log), CLARG(dev_chroma),
-          CLARG(dev_m_big), CLARG(wdh_big), CLARG(iw), CLARG(ih),
-          CLARG(vblocksize_big), CLLOCAL((vblocksize_big + 2 * wdh_big) * sizeof(float)));
-      }
-      dt_opencl_release_mem_object(dev_m_big);
+      double acc = 0.0;
+      size_t n = 0;
+      for(int yy = 1; yy + 1 < ih; yy += 4)
+        for(int xx = 2; xx + 2 < iw; xx += 4)
+        {
+          const float *c0 = host_log + 4 * ((size_t)yy * iw + xx - 1);
+          const float *c1 = host_log + 4 * ((size_t)yy * iw + xx + 1);
+          const float *r0 = host_log + 4 * ((size_t)(yy - 1) * iw + xx);
+          const float *r1 = host_log + 4 * ((size_t)(yy + 1) * iw + xx);
+          const double l0 = 0.22 * c0[0] + 0.61 * c0[1] + 0.17 * c0[2];
+          const double l1 = 0.22 * c1[0] + 0.61 * c1[1] + 0.17 * c1[2];
+          const double l2 = 0.22 * r0[0] + 0.61 * r0[1] + 0.17 * r0[2];
+          const double l3 = 0.22 * r1[0] + 0.61 * r1[1] + 0.17 * r1[2];
+          acc += sqrt((l1 - l0) * (l1 - l0) + (l3 - l2) * (l3 - l2));
+          n++;
+        }
+      if(n) gm_ref = (float)(acc / (double)n);
     }
-    if(err != CL_SUCCESS) goto error;
+    free(host_log);
   }
+
 
   // mix: hi = in - low computed in the kernel; the blurred band lives in
   // dev_high after the v pass; blemish detection and the mix are fused in
@@ -961,7 +922,8 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     CLARG(iw), CLARG(ih), CLARG(ox), CLARG(oy), CLARG(width), CLARG(height),
     CLARG(strength), CLARG(t), CLARG(w),
     CLARG(blemish), CLARG(skingate), CLARG(protect),
-    CLARG(gscale), CLARG(ew), CLARG(eh), CLARG(R), CLARG(edge_eps), CLARG(texture));
+    CLARG(gscale), CLARG(ew), CLARG(eh), CLARG(R), CLARG(edge_eps), CLARG(texture),
+    CLARG(gm_ref));
   if(err != CL_SUCCESS) goto error;
 
 error:
@@ -1012,14 +974,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // exactly the kind of quiet mismatch #18 is about), opt this module out
   // of the GPU pipe whenever the slider is engaged: the pixelpipe then
   // runs the whole module on the CPU and the result matches the export.
-  // NOTE 2026-11-24: the CL kernel still carries the OLD threshold
-  // calibration (covariance eps 0.003, t 0.06-0.48, structure band
-  // 0.3-1.0). The CPU core was recalibrated against measured magnitudes
-  // (see 1da8d82164) and now actually smooths; the CL leg with the old
-  // constants smooths almost nothing, so leaving it enabled means "OpenCL
-  // on = the sliders look dead", which is what user testing kept
-  // reporting. Until the kernel is ported to the new calibration, route
-  // the whole module to the CPU. This costs performance, not correctness.
+  // The CL leg is box-aligned with the CPU but still lands at ~2.1/255 of
+  // smoothing effect against the CPU's 5.0 (see #24 for the measured
+  // table). Correctness beats speed until that is resolved: a test round
+  // must see what the export will produce.
   piece->process_cl_ready = FALSE;
 #endif
 }
@@ -1047,6 +1005,8 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_skinsmooth_blur_v = dt_opencl_create_kernel(program, "skinsmooth_blur_v");
   gd->kernel_skinsmooth_prep = dt_opencl_create_kernel(program, "skinsmooth_prep");
   gd->kernel_skinsmooth_mix = dt_opencl_create_kernel(program, "skinsmooth_mix");
+  gd->kernel_skinsmooth_box_h = dt_opencl_create_kernel(program, "skinsmooth_box_h");
+  gd->kernel_skinsmooth_box_v = dt_opencl_create_kernel(program, "skinsmooth_box_v");
 }
 
 void cleanup_global(dt_iop_module_so_t *self)
@@ -1056,6 +1016,8 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_skinsmooth_blur_v);
   dt_opencl_free_kernel(gd->kernel_skinsmooth_prep);
   dt_opencl_free_kernel(gd->kernel_skinsmooth_mix);
+  dt_opencl_free_kernel(gd->kernel_skinsmooth_box_h);
+  dt_opencl_free_kernel(gd->kernel_skinsmooth_box_v);
   free(self->data);
   self->data = NULL;
 }

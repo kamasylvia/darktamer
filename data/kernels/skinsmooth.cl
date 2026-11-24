@@ -1,3 +1,37 @@
+// Box mean replicating the rust core's `box_mean_4ch` EXACTLY: the
+// window shrinks at the borders and each pixel divides by the number of
+// in-window hits (not a clamped-edge blur). The old chain used a Gaussian
+// with a window of 3*sigma, a different filter whose covariance -- and
+// hence `mag` -- could never match the CPU's, which is why the GPU leg
+// classified every pixel as an edge and smoothed nothing (#24).
+kernel void skinsmooth_box_h(read_only image2d_t in, write_only image2d_t out,
+                             const int radius, const int width, const int height)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+  const int lo = max(0, x - radius);
+  const int hi = min(width - 1, x + radius);
+  float4 acc = (float4)(0.0f);
+  for(int xx = lo; xx <= hi; xx++)
+    acc += read_imagef(in, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(xx, y));
+  write_imagef(out, (int2)(x, y), acc / (float)(hi - lo + 1));
+}
+
+kernel void skinsmooth_box_v(read_only image2d_t in, write_only image2d_t out,
+                             const int radius, const int width, const int height)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+  const int lo = max(0, y - radius);
+  const int hi = min(height - 1, y + radius);
+  float4 acc = (float4)(0.0f);
+  for(int yy = lo; yy <= hi; yy++)
+    acc += read_imagef(in, CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE, (int2)(x, yy));
+  write_imagef(out, (int2)(x, y), acc / (float)(hi - lo + 1));
+}
+
 /*
     This file is part of darktable,
 
@@ -223,7 +257,8 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
                            const float blemish, const float skingate,
                            const float protect, const float gscale,
                            const int emw, const int emh, const int R,
-                           const float edge_eps, const float texture)
+                           const float edge_eps, const float texture,
+                           const float gm_ref)
 {
   // the global ids cover the roi_out rectangle; the source pixel lives
   // at (x+ox, y+oy) inside the input roi (tiling overlap included)
@@ -343,7 +378,11 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
   const float gyl = 0.22f * ln4.x + 0.61f * ln4.y + 0.17f * ln4.z;
   const float gmag = sqrt((gxr - gxl) * (gxr - gxl) + (gyr - gyl) * (gyr - gyl));
   const float gsc = clamp(gscale, 0.02f, 1.5f);
-  const float struct_allow = soft_band(gmag, 0.3f * gsc, 1.0f * gsc);
+  // relative to the frame's own gradient scale: an absolute band cannot
+  // serve a 32 px preview and a 24 MP render (their medians differ ~50x)
+  const float struct_allow = gm_ref > 1e-6f
+      ? soft_band(gmag, 2.0f * gm_ref, 5.0f * gm_ref)
+      : 1.0f;
   const float keep = strength * atten_window(mag, t, w) * hmask * allow
                      * struct_allow * (1.0f - protect * exclv)
                      * (1.0f - 0.6f * boostv);

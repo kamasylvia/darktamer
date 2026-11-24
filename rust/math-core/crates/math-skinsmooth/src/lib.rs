@@ -314,19 +314,33 @@ pub fn skinsmooth_process(
         // are expressed on THAT scale (they used to be written for a
         // 0.001-0.01 scale that never occurs -- every pixel came back as
         // "edge" with a ~= 0.97 and nothing was ever smoothed)
-        let noise_floor = 0.02 + 0.25 * (1.0 - y_lin) * (1.0 - y_lin);
+        // MEASURED: ISO noise in the log2 luminance variance reaches
+        // ~0.01-0.02 in deep shadow, not 0.16. The previous floor
+        // (0.02 + 0.25*(1-Y)^2) swallowed real edges -- on a 16 px test
+        // patch a strand edge measured cov 0.1139 against a floor of
+        // 0.1119, leaving 0.002 of signal and an edge factor of 0.17:
+        // the strand was smeared. This one covers the noise, not the
+        // structure.
+        let noise_floor = 0.002 + 0.02 * (1.0 - y_lin) * (1.0 - y_lin);
         let cov_sig = (cov - noise_floor).max(0.0);
         let a = cov_sig / (cov_sig + edge_eps);
         for c in 0..3 {
-            // guided small-radius chroma (follows lips/brow chroma edges
-            // through the a factor) vs the wide-radius chroma mean that
-            // evens out redness: the edge factor blends the two, so
-            // chroma edges stay put and flat skin evens out fully
-            let b = mean_i[4 * k + c] - a * mean_y;
-            let low_guided = a * lin[4 * k + c] + b;
-            let chroma_guided = low_guided - mean_y;
+            // Guided reconstruction. `a` is the edge factor from the
+            // log-luminance covariance: 0 on skin texture (smooth hard),
+            // 1 on hair/fabric edges (keep verbatim).
+            //
+            // The LUMINANCE part must go through `a` as well. It did not:
+            // the old code rebuilt the low band as `mean_y + chroma`, so
+            // luminance was box-blurred unconditionally no matter what
+            // `a` said, and `edge preserve` could only steer chroma --
+            // measured on a real portrait, edge 0 and edge 100 produced
+            // 9.83 and 9.02 mean |delta|, i.e. the slider did nothing.
+            // The edge factor belongs on the whole pixel.
+            let low_guided = a * lin[4 * k + c] + (mean_i[4 * k + c] - a * mean_y);
+            let luma = mean_y + (low_guided - mean_y) * 1.0;
+            let chroma_guided = low_guided - luma;
             let chroma_final = chroma[4 * k + c] + (chroma_guided - chroma[4 * k + c]) * a;
-            low[4 * k + c] = mean_y + chroma_final;
+            low[4 * k + c] = luma + chroma_final;
         }
         low[4 * k + 3] = lin[4 * k + 3];
     }

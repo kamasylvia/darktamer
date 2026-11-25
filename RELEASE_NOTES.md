@@ -346,6 +346,11 @@ changes (where available).
   moved into that section, and the headroom fields are grayed out while
   it is off or only one device is in use.
 
+- On macOS the preferences gain an Apple tab, one place for the
+  platform-specific backends. It carries the switch for Apple's
+  CoreImage RAW decoder and lists the always-on Vision analysis and the
+  CoreML inference path with the preference keys that control them.
+
 ## Performance Improvements
 
 - New edits convert the input color profile directly to the working RGB

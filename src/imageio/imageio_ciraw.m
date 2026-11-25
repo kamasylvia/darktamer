@@ -67,7 +67,8 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
                                           const char *filename,
                                           dt_mipmap_buffer_t *buf)
 {
-  if(!dt_imageio_ciraw_enabled()) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  dt_print(DT_DEBUG_ALWAYS, "[ciraw] open %s\n", filename);
+  if(!dt_imageio_ciraw_enabled()) { dt_print(DT_DEBUG_ALWAYS, "[ciraw] disabled by conf\n"); return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
   if(!img || !filename) return DT_IMAGEIO_LOAD_FAILED;
 
   @autoreleasepool
@@ -77,40 +78,68 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
 
     CIFilter *rawFilter = [CIRAWFilter filterWithImageURL:url options:@{}];
     CIRAWFilter *filter = (CIRAWFilter *)rawFilter;
-    if(!filter) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+    if(!filter) { dt_print(DT_DEBUG_ALWAYS, "[ciraw] no filter\n"); return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
 
     // CIRAWFilter has no output colour space property: the conversion is
     // chosen at render time, below, where the CIContext is told to work in
     // extended linear sRGB so the pipeline receives scene-linear data
     // without a second transfer curve applied.
     CIImage *out = filter.outputImage;
-    if(!out) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+    if(!out) { dt_print(DT_DEBUG_ALWAYS, "[ciraw] no outputImage\n"); return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
 
     const size_t w = (size_t)CGRectGetWidth(out.extent);
     const size_t h = (size_t)CGRectGetHeight(out.extent);
+    dt_print(DT_DEBUG_ALWAYS, "[ciraw] decoded %zux%zu\n", w, h);
     if(w < 8 || h < 8) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
 
     // Render straight into the mipmap buffer dt already allocated.
-    const size_t bpp = 4 * sizeof(float);
-    if(!dt_mipmap_cache_alloc(buf, img))
-      return DT_IMAGEIO_CACHE_FULL;
+    // the buffer is sized from img->width/height, so those and the buffer
+    // descriptor have to be set BEFORE the allocation -- the png loader
+    // does the same, and getting the order wrong hands CIContext a buffer
+    // it cannot fill
+    img->width = (int32_t)w;
+    img->height = (int32_t)h;
+    img->buf_dsc.channels = 4;
+    img->buf_dsc.datatype = TYPE_FLOAT;
 
+    const size_t bpp = 4 * sizeof(float);
+    float *mipbuf = (float *)dt_mipmap_cache_alloc(buf, img);
+    if(!mipbuf)
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[ciraw] mipmap alloc failed\n");
+      return DT_IMAGEIO_CACHE_FULL;
+    }
+
+    // Working space must be the linear sRGB we render into, NOT kCFNull:
+    // with a null working space CoreImage skips its colour conversion and
+    // the raw primaries come through unconverted -- measured as a green
+    // cast against the rawspeed render of the same file.
+    CGColorSpaceRef lin = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
     CIContext *ctx = [CIContext contextWithOptions:@{
-      kCIContextWorkingColorSpace : (id)kCFNull,
-      kCIContextOutputColorSpace : (id)kCFNull
+      kCIContextWorkingColorSpace : (__bridge id)lin
     }];
     if(!ctx) return DT_IMAGEIO_LOAD_FAILED;
 
     // bounds and format: 32-bit float, RGBA
     [ctx render:out
-       toBitmap:buf->buf
+       toBitmap:mipbuf
        rowBytes:w * bpp
          bounds:CGRectMake(0, 0, w, h)
          format:kCIFormatRGBAf
-     colorSpace:CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB)];
+     colorSpace:lin];
+    CGColorSpaceRelease(lin);
 
-    img->width = (int32_t)w;
-    img->height = (int32_t)h;
+    // Orientation: let CIRAW apply it and tell darktable the result is
+    // upright. The filter's outputImage extent already reflects the
+    // orientation it was given, so also setting img->orientation would
+    // flip the image a second time -- measured: the render came out
+    // landscape when the file is portrait.
+    {
+      id orient = filter.properties[(id)kCGImagePropertyOrientation];
+      if(orient) filter.orientation = (CGImagePropertyOrientation)[orient intValue];
+      img->orientation = ORIENTATION_NONE;
+    }
+
     // already demosaiced: the demosaic module skips itself when filters is 0
     img->buf_dsc.filters = 0u;
     img->flags &= ~DT_IMAGE_RAW;
@@ -123,6 +152,7 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
       for(int j = 0; j < 4; j++)
         img->d65_color_matrix[4 * i + j] = (i == j) ? 1.0f : 0.0f;
 
+    dt_print(DT_DEBUG_ALWAYS, "[ciraw] OK\n");
     return DT_IMAGEIO_OK;
   }
 }

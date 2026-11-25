@@ -67,8 +67,7 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
                                           const char *filename,
                                           dt_mipmap_buffer_t *buf)
 {
-  dt_print(DT_DEBUG_ALWAYS, "[ciraw] open %s\n", filename);
-  if(!dt_imageio_ciraw_enabled()) { dt_print(DT_DEBUG_ALWAYS, "[ciraw] disabled by conf\n"); return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
+  if(!dt_imageio_ciraw_enabled()) { return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
   if(!img || !filename) return DT_IMAGEIO_LOAD_FAILED;
 
   @autoreleasepool
@@ -78,18 +77,17 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
 
     CIFilter *rawFilter = [CIRAWFilter filterWithImageURL:url options:@{}];
     CIRAWFilter *filter = (CIRAWFilter *)rawFilter;
-    if(!filter) { dt_print(DT_DEBUG_ALWAYS, "[ciraw] no filter\n"); return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
+    if(!filter) { return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
 
     // CIRAWFilter has no output colour space property: the conversion is
     // chosen at render time, below, where the CIContext is told to work in
     // extended linear sRGB so the pipeline receives scene-linear data
     // without a second transfer curve applied.
     CIImage *out = filter.outputImage;
-    if(!out) { dt_print(DT_DEBUG_ALWAYS, "[ciraw] no outputImage\n"); return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
+    if(!out) { return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
 
     const size_t w = (size_t)CGRectGetWidth(out.extent);
     const size_t h = (size_t)CGRectGetHeight(out.extent);
-    dt_print(DT_DEBUG_ALWAYS, "[ciraw] decoded %zux%zu\n", w, h);
     if(w < 8 || h < 8) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
 
     // Render straight into the mipmap buffer dt already allocated.
@@ -106,7 +104,6 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     float *mipbuf = (float *)dt_mipmap_cache_alloc(buf, img);
     if(!mipbuf)
     {
-      dt_print(DT_DEBUG_ALWAYS, "[ciraw] mipmap alloc failed\n");
       return DT_IMAGEIO_CACHE_FULL;
     }
 
@@ -138,6 +135,7 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
       id orient = filter.properties[(id)kCGImagePropertyOrientation];
       if(orient) filter.orientation = (CGImagePropertyOrientation)[orient intValue];
       img->orientation = ORIENTATION_NONE;
+    dt_print(DT_DEBUG_IMAGEIO, "[ciraw] %s -> %zux%zu\n", filename, w, h);
     }
 
     // already demosaiced: the demosaic module skips itself when filters is 0
@@ -151,8 +149,6 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     for(int i = 0; i < 4; i++)
       for(int j = 0; j < 4; j++)
         img->d65_color_matrix[4 * i + j] = (i == j) ? 1.0f : 0.0f;
-
-    dt_print(DT_DEBUG_ALWAYS, "[ciraw] OK\n");
     return DT_IMAGEIO_OK;
   }
 }

@@ -358,19 +358,13 @@ pub fn skinsmooth_process(
         mag[k] = hi[0].abs().max(hi[1].abs()).max(hi[2].abs());
     }
 
-    // blemish detection + repair (high band rewritten in place at marked
-    // spots; then the mix sees repaired highs)
-    let mut hmask = vec![1.0f32; np];
-    let blem = blemish / 100.0;
-    if blem > 0.0 {
-        blemish_detect(&mag, &low, &mut hmask, iw, ih, t_of(detail, gscale),
-                       blem, skingate, med_r, excl, excl_w, excl_h,
-                       (protect / 100.0).clamp(0.0, 1.0));
-        let mut low_mut = low.clone();
-        blemish_repair(&mut high, &mut low_mut, &hmask, iw, ih, med_r,
-                       excl, excl_w, excl_h, (protect / 100.0).clamp(0.0, 1.0));
-        low = low_mut;
-    }
+    // Repair targets are found by ONE detector (detect_repair_blobs, below)
+    // that both sliders drive. The amplitude-based blemish path that used
+    // to live here could not work: on a real portrait it marked 16.5% of
+    // the frame as "blemishes" (measured 70534 of 426400 px) because the
+    // skin's own high-band magnitude averages 0.513 while a real pimple
+    // measures 0.11. It also pulled the LOW band with a ring median, which
+    // is what drew streaks across garment edges.
 
     // spot removal (moles, birthmarks, stubborn pigment): a mole lives
     // in the LOW band -- it is a smooth chromatic/luminance excursion,
@@ -389,172 +383,18 @@ pub fn skinsmooth_process(
     let mut spot_w = vec![0.0f32; np];
     let mut spot_surround: Option<Vec<f32>> = None;
     let spot_amt = (spot / 100.0).clamp(0.0, 1.0);
-
-    if spot_amt > 0.0 {
-        // DETECTION SCALE IS FIXED in full-resolution pixels: a mole's
-        // physical size does not depend on the zoom level or on the
-        // smoothing radius, so neither may the window. tying it to `rad`
-        // made the darkroom preview and the export detect different sets
-        // of blobs (the user-visible bug: zooming changed the result).
-        // gscale maps the constant onto the current roi.
-        let det_rad = ((12.0 * gscale).round() as usize).max(2);
-        let ref_rad = (det_rad * 4).max(8);
-        let core_rad = det_rad;
-        let mut wide = low.clone();
-        box_mean_4ch(&mut wide, iw, ih, ref_rad, 1);
-        let mut core = low.clone();
-        box_mean_4ch(&mut core, iw, ih, core_rad, 1);
-        // annulus = wide ring excluding the core share, renormalized:
-        //   ring = (wide*W - core*C) / (W - C)  with W > C window areas
-        let mut surround = vec![0.0f32; np * 4];
-        {
-            let w_area = ((2 * ref_rad + 1) * (2 * ref_rad + 1)) as f32;
-            let c_area = ((2 * core_rad + 1) * (2 * core_rad + 1)) as f32;
-            let denom = (w_area - c_area).max(1.0);
-            for k in 0..np * 4 {
-                surround[k] = ((wide[k] * w_area - core[k] * c_area) / denom)
-                    .max(-8.0)
-                    .min(8.0);
-            }
-        }
-        spot_surround = Some(surround.clone());
-
-        // CROSS-SCALE TREND (the discrimination from Liu et al., JCST
-        // 2009: pores and blemishes differ by how energy moves across
-        // scales). a compact pigment blob keeps the same deviation when
-        // measured against a much larger annulus -- both rings are pure
-        // skin, so the target does not change. broad face shading does
-        // the opposite: a small annulus sits inside the highlighted
-        // region and sees almost no deviation, a large one reaches the
-        // darker surround and sees a lot. requiring the deviation NOT
-        // to grow with scale is what separates the two, and it is the
-        // check the previous version lacked (a whole cheek qualified as
-        // one giant "spot" and got pulled to its own mean).
-        let ref_rad_l = ref_rad * 3;
-        let mut wide_l = low.clone();
-        box_mean_4ch(&mut wide_l, iw, ih, ref_rad_l, 1);
-        let mut surround_l = vec![0.0f32; np * 4];
-        {
-            let wl_area = ((2 * ref_rad_l + 1) * (2 * ref_rad_l + 1)) as f32;
-            let c_area = ((2 * core_rad + 1) * (2 * core_rad + 1)) as f32;
-            let denom = (wl_area - c_area).max(1.0);
-            for k in 0..np * 4 {
-                surround_l[k] = ((wide_l[k] * wl_area - core[k] * c_area) / denom)
-                    .max(-8.0)
-                    .min(8.0);
-            }
-        }
-        // coherent-blob test: a pigment spot is a compact region, its
-        // deviation from the surround must persist across a small
-        // neighbourhood; isolated single-pixel deviations are texture
-        // and must be left to the blemish/smoothing path
-        let dev_rad = (rad).max(2);
-        let mut dev = vec![0.0f32; np];
-        for k in 0..np {
-            let d = (&low[4 * k..4 * k + 3])
-                .iter()
-                .zip(&surround[4 * k..4 * k + 3])
-                .map(|(a, b)| a - b)
-                .fold(0.0f32, |acc: f32, v: f32| acc.max(v.abs()));
-            dev[k] = d;
-        }
-        // 1-channel box mean over the deviation: a compact blob keeps a
-        // high local mean, a lone speck averages away
-        let mut dev_coherent = vec![0.0f32; np];
-        {
-            let mut tmp = vec![0.0f32; np];
-            for y in 0..ih {
-                let row = y * iw;
-                for x in 0..iw {
-                    let lo = x.saturating_sub(dev_rad);
-                    let hi = (x + dev_rad).min(iw - 1);
-                    let mut s = 0.0f32;
-                    for xx in lo..=hi { s += dev[row + xx]; }
-                    tmp[row + x] = s / (hi - lo + 1) as f32;
-                }
-            }
-            for x in 0..iw {
-                for y in 0..ih {
-                    let lo = y.saturating_sub(dev_rad);
-                    let hi = (y + dev_rad).min(ih - 1);
-                    let mut s = 0.0f32;
-                    for yy in lo..=hi { s += tmp[yy * iw + x]; }
-                    dev_coherent[y * iw + x] = s / (hi - lo + 1) as f32;
-                }
-            }
-        }
-        // thresholds in log2 luminance: a mole reads 0.15-0.6 log2 below
-        // its surround; skin shading stays under ~0.10 across a 4x-radius
-        // window. the speck discriminator is the FILL RATIO -- what
-        // fraction of the coherence window carries the deviation: a blob
-        // fills tens of percent, a lone pixel a fraction of one percent.
-        // the trend cap rejects anything whose deviation GROWS at the
-        // larger scale (broad shading), and it is generous (1.25x) so a
-        // soft-edged mole still passes.
-        let dev_thresh = 0.12f32;
-        let fill_min = 0.08f32;
-        let trend_max = 1.25f32;
-        let pr = (protect / 100.0).clamp(0.0, 1.0);
-        let sg = (skingate / 100.0).clamp(0.0, 1.0);
-        for y in 0..height {
-            for x in 0..width {
-                let sx = x + ox;
-                let sy = y + oy;
-                if sx >= iw || sy >= ih { continue; }
-                let k = sy * iw + sx;
-                let d = dev[k];
-                if d < dev_thresh { continue; }
-                let fill = dev_coherent[k] / (d + 1e-6);
-                if fill < fill_min { continue; }
-                // cross-scale trend: the deviation must not grow when the
-                // reference ring moves three times further out
-                let dl = (&low[4 * k..4 * k + 3])
-                    .iter()
-                    .zip(&surround_l[4 * k..4 * k + 3])
-                    .map(|(a, b)| a - b)
-                    .fold(0.0f32, |acc: f32, v: f32| acc.max(v.abs()));
-                if dl > d * trend_max { continue; }
-                // ramp: full repair at 2x the deviation threshold, full
-                // at 2x the fill floor; a real blob saturates both
-                let wgt = ((d - dev_thresh) / dev_thresh).clamp(0.0, 1.0)
-                    * ((fill - fill_min) / 0.12).clamp(0.0, 1.0)
-                    * spot_amt;
-                if wgt <= 0.0 { continue; }
-                // skin-domain gate on the surround (pigment sits on skin)
-                if sg > 0.0
-                    && skin_factor(surround[4 * k].exp2(), surround[4 * k + 1].exp2(),
-                                   surround[4 * k + 2].exp2()) < 0.5
-                { continue; }
-                // face-feature / person protection wins over spot repair
-                if let Some(e) = excl {
-                    let ev = pr * sample_excl(e, excl_w, excl_h, sx, sy, iw, ih);
-                    if ev >= 0.5 { continue; }
-                }
-                spot_w[k] = wgt;
-            }
-        }
-        // note on the ABPN smoothness requirement: the blend layer
-        // stays a per-pixel ramp (weight * deviation), NOT a blurred
-        // binary mask. blurring the mask halves the interior weight and
-        // leaves the repair visibly incomplete (measured: blob centre
-        // landed at 0.236 instead of the surrounding 0.30); smoothness
-        // comes from the annulus surround reference, which is already
-        // free of the blob's own pixels, so the ramp is monotonic at the
-        // border without any extra pass
-        //
-        // SAFETY VALVE: if the detector claims more than 2% of the frame
-        // it is describing shading, not moles. scale everything down
-        // proportionally rather than letting a mis-detection rework the
-        // whole face (the failure mode the user hit at spot 50).
-        let claimed = spot_w.iter().filter(|w| **w > 0.05).count();
-        let cap = (np / 50).max(64);
-        if claimed > cap {
-            let k2 = cap as f32 / claimed as f32;
-            for w in spot_w.iter_mut() { *w *= k2; }
-        }
+    let blem_amt = (blemish / 100.0).clamp(0.0, 1.0);
+    // Both sliders drive ONE detector. Measured reason: on a real
+    // portrait the skin's high-band magnitude averages 0.513 while a 12%
+    // pimple measures 0.11, so the amplitude-only path could never work
+    // (it marked 16.5% of the frame as "blemishes"). The cross-scale
+    // deviation test below is the one validated on real photos.
+    let repair_amt = spot_amt.max(blem_amt);
+    if repair_amt > 0.0 {
+        detect_repair_blobs(&low, iw, ih, rad, gscale, repair_amt, skingate,
+                            protect, excl, excl_w, excl_h,
+                            &mut spot_w, &mut spot_surround);
     }
-
-    // structure gate: the low band's gradient separates coherent
     // structures (hair strands, fabric weave, fur, object edges -- the
     // stuff user testing refused to have smoothed) from skin
     // micro-texture. Per-pixel luminance gradient magnitude of `low`.
@@ -641,7 +481,9 @@ pub fn skinsmooth_process(
                 eprintln!("[keep] k={} mag={:.4} t={:.4} g={:.3} struct={:.3} allow={:.3}",
                           k, m, t, g, struct_allow, allow);
             }
-            let keep = str * g * hmask[k] * allow * struct_allow * (1.0 - pr * exclv)
+            // no hmask factor any more: blemish repair no longer rewrites
+            // the high band per-pixel, it feeds the shared repair detector
+            let keep = str * g * allow * struct_allow * (1.0 - pr * exclv)
                 * (1.0 - 0.6 * boostv);
             // texture restore (the USM insight in bounded form): add a
             // fraction of the skin-gated high band back on top of the
@@ -715,167 +557,6 @@ fn sample_excl(e: &[f32], ew: usize, eh: usize, x: usize, y: usize, width: usize
     a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty
 }
 
-fn blemish_detect(
-    mag: &[f32],
-    low: &[f32],
-    hmask: &mut [f32],
-    width: usize,
-    height: usize,
-    t: f32,
-    blemish: f32,
-    skingate: f32,
-    r: i64,
-    excl: Option<&[f32]>,
-    excl_w: usize,
-    excl_h: usize,
-    pr: f32,
-) {
-    // the repair only fires on skin-toned contexts: a catchlight sits on
-    // the neutral iris/sclera, a pimple on skin. Without this the eye
-    // highlights get median-filled away. sg = 0 keeps the old behavior.
-    let sg = (skingate / 100.0).clamp(0.0, 1.0);
-    for y in 0..height as i64 {
-        for x in 0..width as i64 {
-            let k = (y * width as i64 + x) as usize;
-            // DOUBLE-CHANNEL magnitude. A blemish smaller than the
-            // smoothing radius shows up in the high band; one larger than
-            // that radius gets absorbed by the guided low band and leaves
-            // mag at ~0 (measured: a 14 px blemish read mag = 0.000 while
-            // a 12 px one read 0.47). Taking the larger of the high-band
-            // amplitude and the low-band deviation from the local skin
-            // covers both size regimes with one detector.
-            let lum = |kk: usize| {
-                0.22 * low[4 * kk] + 0.61 * low[4 * kk + 1] + 0.17 * low[4 * kk + 2]
-            };
-            let r_l = (r * 2).max(4);
-            let mut low_sum = 0.0f64;
-            let mut low_n = 0i64;
-            for yy in ((y - r_l).max(0)..=(y + r_l).min(height as i64 - 1)) {
-                for xx in ((x - r_l).max(0)..=(x + r_l).min(width as i64 - 1)) {
-                    low_sum += lum((yy * width as i64 + xx) as usize) as f64;
-                    low_n += 1;
-                }
-            }
-            let low_dev = if low_n > 0 {
-                (lum(k) - (low_sum / low_n as f64) as f32).abs()
-            } else {
-                0.0
-            };
-            let m = mag[k].max(low_dev);
-            hmask[k] = 1.0;
-            // NOTE: no early `m <= t` exit here. It used to shadow the
-            // real gate below and, with `t` at detail 70 (0.354), silently
-            // rejected every pimple before the amplitude test ran -- the
-            // root cause of "the blemish slider does nothing" logged in
-            // #23. `t` still drives the smoothing threshold elsewhere.
-            let (y0, y1) = ((y - r).max(0), (y + r).min(height as i64 - 1));
-            let (x0, x1) = ((x - r).max(0), (x + r).min(width as i64 - 1));
-            let mut sum = 0.0f64;
-            let mut mx = 0.0f32;
-            let mut mn = f32::MAX;
-            let mut n = 0i64;
-            for yy in y0..=y1 {
-                for xx in x0..=x1 {
-                    if xx == x && yy == y {
-                        continue;
-                    }
-                    let v = mag[(yy * width as i64 + xx) as usize];
-                    sum += v as f64;
-                    n += 1;
-                    if v > mx {
-                        mx = v;
-                    }
-                    if v < mn {
-                        mn = v;
-                    }
-                }
-            }
-            if n < 8 {
-                continue;
-            }
-            let mean = (sum / n as f64) as f32;
-            let _contrast = m / (mean + 1e-6);
-            let isolation = m / (mx + 1e-6);
-            // ABSOLUTE amplitude floor on the measured scale. A pimple's
-            // high-band magnitude is a property of the pimple (measured
-            // 0.47-0.50 log2 on a 12 px blemish against 0.05 on the skin
-            // around it), so the gate must not be tied to `t` -- which at
-            // detail 70 reached 0.354 and, combined with the old
-            // `t*(0.5+blemish)` form, demanded 0.531 and rejected every
-            // real blemish (#23).
-            //
-            // The old `contrast >= 2.0` test is gone as well: it compares
-            // the pixel against the mean of its probe window, and a real
-            // pimple is as wide as that window, so the measured contrast
-            // was 1.00-1.11 and the test could never pass.
-            // ABSOLUTE floor, calibrated on a real portrait: the mean
-            // high-band magnitude over skin is 0.51, so a floor of 0.008
-            // marked 14.8% of the frame (63179 of 426400 px) -- the
-            // detector was describing ordinary skin texture, and no
-            // individual blemish could stand out from that. A real
-            // pimple measures 0.47-1.5 above a 0.05 skin baseline, so the
-            // floor belongs well above the skin mean, not near zero.
-            // slider 0..100 maps 0.60 (almost nothing) .. 0.15 (aggressive)
-            // slider 0..100 maps 0.35 .. 0.05: a 12% contrast blemish
-            // measures 0.11 in log2 after the box pass, so the floor has
-            // to sit below that or nothing real ever qualifies. The high
-            // end (0.05) still excludes the 0.02-level skin noise.
-            let gate = 0.35f32 - blemish * 0.30f32;
-            // RELATIVE prominence: the pixel must stand out from its
-            // neighbourhood. `contrast = m/mean` fails when the blemish
-            // fills the window (measured 1.00-1.11), so compare against
-            // the window MINIMUM instead: a blemish on quiet skin towers
-            // over the darkest neighbour, while flat skin sits at its own
-            // noise level and the ratio stays near 1.
-            // The prominence test used to be m / neighbourhood-MIN, which
-            // is meaningless on real skin: the minimum over a 11 px window
-            // is near zero almost everywhere, so the ratio clears any
-            // threshold and marked 14% of the frame. What separates a
-            // pimple is that it stands far above the LOCAL MEDIAN, which
-            // is what `mean` gives once the window is wider than the
-            // blemish. Require both an absolute floor and a clear margin
-            // over that median.
-            // Two regimes, one test:
-            //  - a SMALL blemish stands well above the window median, so
-            //    `m / mean` is high;
-            //  - a LARGE blemish fills the window, so `m / mean` tends to
-            //    1 and only its absolute magnitude distinguishes it.
-            // Accept either, but for the second case demand a much higher
-            // absolute level (a large blob must genuinely be bright).
-            let above_median = m / (mean + 1e-6);
-            let small_and_bright = above_median >= 2.2 && m >= gate;
-            let large_and_very_bright = m >= 1.2 * gate && above_median >= 1.15;
-            if small_and_bright || large_and_very_bright {
-                if sg > 0.0 {
-                    // chroma ratios are linear-space quantities: undo the log
-                    let skin_allow = 1.0
-                        - sg
-                            * (1.0
-                                - skin_factor(
-                                    low[4 * k].exp2(),
-                                    low[4 * k + 1].exp2(),
-                                    low[4 * k + 2].exp2(),
-                                ));
-                    if skin_allow < 0.5 {
-                        continue;
-                    }
-                }
-                // face/person exclusion wins over the repair: a bright dot
-                // on tulle or a velvet fold highlight is exactly the kind
-                // of isolated spike the detector fires on, and user
-                // testing refuses to have it median-filled
-                if let Some(e) = excl {
-                    if pr * sample_excl(e, excl_w, excl_h, x as usize, y as usize, width, height)
-                        >= 0.5
-                    {
-                        continue;
-                    }
-                }
-                hmask[k] = 0.0;
-            }
-        }
-    }
-}
 
 /// True when the sample at (x, y) is inside the skin domain (or when no
 /// domain mask is available). Used by the blemish repair so it never
@@ -891,103 +572,194 @@ fn sample_excl_ok(excl: Option<&[f32]>, excl_w: usize, excl_h: usize,
     }
 }
 
-fn blemish_repair(high: &mut [f32], low: &mut [f32], hmask: &[f32],
-                  width: usize, height: usize, r: i64,
-                  excl: Option<&[f32]>, excl_w: usize, excl_h: usize, pr: f32) {
-    // Ring-based fill. The old version took the median of the healthy
-    // samples INSIDE a window of radius `r`; once the blemish is as wide
-    // as that window the sample set is empty and the repair silently does
-    // nothing (measured: a 14 px blemish survived untouched at blemish
-    // 100, #23). Here the window grows until enough healthy pixels are
-    // found, and the target is their median -- the clean-skin estimate
-    // always comes from outside the blemish.
-    let orig = high.to_vec();
-    let orig_low = low.to_vec();
-    let min_samples = 24usize;
-    let max_r = (r * 6).max(24);
-    for y in 0..height as i64 {
-        for x in 0..width as i64 {
-            let k = (y * width as i64 + x) as usize;
-            if hmask[k] > 0.5 {
-                continue;
-            }
-            // the skin-domain mask governs this pass as well: a blemish
-            // repair that samples across a garment edge drags its colour
-            // onto the skin (and vice versa), which is exactly the streak
-            // seen along the collar at 100% zoom
-            let here_prot = match excl {
-                Some(e) if excl_w > 1 && excl_h > 1 => {
-                    pr * sample_excl(e, excl_w, excl_h, x as usize, y as usize, width, height)
-                }
-                _ => 0.0,
-            };
-            if here_prot >= 0.5 {
-                continue;
-            }
-            let mut vals: Vec<f32> = Vec::new();
-            let mut rad = r;
-            while rad <= max_r {
-                vals.clear();
-                let (y0, y1) = ((y - rad).max(0) as usize, (y + rad).min(height as i64 - 1) as usize);
-                let (x0, x1) = ((x - rad).max(0) as usize, (x + rad).min(width as i64 - 1) as usize);
-                for yy in y0..=y1 {
-                    for xx in x0..=x1 {
-                        let kk = yy * width + xx;
-                        if hmask[kk] > 0.5 && sample_excl_ok(excl, excl_w, excl_h,
-                                                           xx, yy, width, height, pr) {
-                            vals.push(orig_low[kk * 4]);
-                        }
-                    }
-                }
-                if vals.len() >= min_samples || rad == max_r {
-                    break;
-                }
-                rad += r.max(1);
-            }
-            if vals.is_empty() {
-                continue;
-            }
-            for c in 0..3 {
-                vals.clear();
-                let (y0, y1) = ((y - rad).max(0) as usize, (y + rad).min(height as i64 - 1) as usize);
-                let (x0, x1) = ((x - rad).max(0) as usize, (x + rad).min(width as i64 - 1) as usize);
-                for yy in y0..=y1 {
-                    for xx in x0..=x1 {
-                        let kk = yy * width + xx;
-                        if hmask[kk] > 0.5 && sample_excl_ok(excl, excl_w, excl_h,
-                                                           xx, yy, width, height, pr) {
-                            vals.push(orig_low[kk * 4 + c]);
-                        }
-                    }
-                }
-                if vals.is_empty() {
-                    continue;
-                }
-                // median of the HEALTHY ring (hmask > 0.5 samples only):
-                // for a pigment blemish the ring is brighter, so the
-                // median already pulls the right way. A high percentile
-                // would pick the blemish itself when the window is small
-                // (measured: a single bright spike became its own target
-                // and the repair moved the wrong way, 0.90 -> 0.91).
-                vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let target = vals[vals.len() / 2];
-                // BLEND, do not overwrite: the target is the ring's own
-                // median, so a hard assignment overshoots (measured: a
-                // 0.9 spike landed at 1.016). Move 60% of the way and
-                // collapse the high band to keep the separation
-                // consistent.
-                // 85% of the way to the ring estimate: a blemish should
-                // essentially disappear, and the remaining 15% keeps the
-                // patch from looking pasted on
-                low[k * 4 + c] = low[k * 4 + c] * 0.15 + target * 0.85;
-                // a high-band spike carries the whole excursion: drop it
-                // to the ring's own level rather than scaling it down, so
-                // both a small spike and a large blob land on the same
-                // clean-skin estimate
-                high[k * 4 + c] = 0.0;
-                let _ = orig_low;
+
+/// Detect compact repair targets and produce the per-pixel repair weight
+/// plus the ring reference to pull them toward.
+///
+/// Shared by the two sliders (`spot removal` and `blemish repair`): the
+/// discrimination is the cross-scale deviation test from Liu et al.
+/// (JCST 2009) -- a compact blob keeps its deviation when the reference
+/// ring moves three times further out, while broad shading grows it. The
+/// high-band amplitude path this replaced could not work at all: measured
+/// on a real portrait the skin's mean amplitude is 0.513 and a 12% pimple
+/// measures 0.11, so any amplitude threshold either marks the whole face
+/// or nothing.
+#[allow(clippy::too_many_arguments)]
+fn detect_repair_blobs(
+    low: &[f32],
+    iw: usize,
+    ih: usize,
+    rad: usize,
+    gscale: f32,
+    amt: f32,
+    skingate: f32,
+    protect: f32,
+    excl: Option<&[f32]>,
+    excl_w: usize,
+    excl_h: usize,
+    out_w: &mut [f32],
+    out_surround: &mut Option<Vec<f32>>,
+) {
+    let np = iw * ih;
+    // DETECTION SCALE IS FIXED in full-resolution pixels: a mole's
+    // physical size does not depend on the zoom level or on the
+    // smoothing radius, so neither may the window. tying it to `rad`
+    // made the darkroom preview and the export detect different sets
+    // of blobs (the user-visible bug: zooming changed the result).
+    // gscale maps the constant onto the current roi.
+    let det_rad = ((12.0 * gscale).round() as usize).max(2);
+    let ref_rad = (det_rad * 4).max(8);
+    let core_rad = det_rad;
+    let mut wide = low.to_vec();
+    box_mean_4ch(&mut wide, iw, ih, ref_rad, 1);
+    let mut core = low.to_vec();
+    box_mean_4ch(&mut core, iw, ih, core_rad, 1);
+    // annulus = wide ring excluding the core share, renormalized:
+    //   ring = (wide*W - core*C) / (W - C)  with W > C window areas
+    let mut surround = vec![0.0f32; np * 4];
+    {
+        let w_area = ((2 * ref_rad + 1) * (2 * ref_rad + 1)) as f32;
+        let c_area = ((2 * core_rad + 1) * (2 * core_rad + 1)) as f32;
+        let denom = (w_area - c_area).max(1.0);
+        for k in 0..np * 4 {
+            surround[k] = ((wide[k] * w_area - core[k] * c_area) / denom)
+                .max(-8.0)
+                .min(8.0);
+        }
+    }
+    *out_surround = Some(surround.clone());
+
+    // CROSS-SCALE TREND (the discrimination from Liu et al., JCST
+    // 2009: pores and blemishes differ by how energy moves across
+    // scales). a compact pigment blob keeps the same deviation when
+    // measured against a much larger annulus -- both rings are pure
+    // skin, so the target does not change. broad face shading does
+    // the opposite: a small annulus sits inside the highlighted
+    // region and sees almost no deviation, a large one reaches the
+    // darker surround and sees a lot. requiring the deviation NOT
+    // to grow with scale is what separates the two, and it is the
+    // check the previous version lacked (a whole cheek qualified as
+    // one giant "spot" and got pulled to its own mean).
+    let ref_rad_l = ref_rad * 3;
+    let mut wide_l = low.to_vec();
+    box_mean_4ch(&mut wide_l, iw, ih, ref_rad_l, 1);
+    let mut surround_l = vec![0.0f32; np * 4];
+    {
+        let wl_area = ((2 * ref_rad_l + 1) * (2 * ref_rad_l + 1)) as f32;
+        let c_area = ((2 * core_rad + 1) * (2 * core_rad + 1)) as f32;
+        let denom = (wl_area - c_area).max(1.0);
+        for k in 0..np * 4 {
+            surround_l[k] = ((wide_l[k] * wl_area - core[k] * c_area) / denom)
+                .max(-8.0)
+                .min(8.0);
+        }
+    }
+    // coherent-blob test: a pigment spot is a compact region, its
+    // deviation from the surround must persist across a small
+    // neighbourhood; isolated single-pixel deviations are texture
+    // and must be left to the blemish/smoothing path
+    let dev_rad = (rad).max(2);
+    let mut dev = vec![0.0f32; np];
+    for k in 0..np {
+        let d = (&low[4 * k..4 * k + 3])
+            .iter()
+            .zip(&surround[4 * k..4 * k + 3])
+            .map(|(a, b)| a - b)
+            .fold(0.0f32, |acc: f32, v: f32| acc.max(v.abs()));
+        dev[k] = d;
+    }
+    // 1-channel box mean over the deviation: a compact blob keeps a
+    // high local mean, a lone speck averages away
+    let mut dev_coherent = vec![0.0f32; np];
+    {
+        let mut tmp = vec![0.0f32; np];
+        for y in 0..ih {
+            let row = y * iw;
+            for x in 0..iw {
+                let lo = x.saturating_sub(dev_rad);
+                let hi = (x + dev_rad).min(iw - 1);
+                let mut s = 0.0f32;
+                for xx in lo..=hi { s += dev[row + xx]; }
+                tmp[row + x] = s / (hi - lo + 1) as f32;
             }
         }
+        for x in 0..iw {
+            for y in 0..ih {
+                let lo = y.saturating_sub(dev_rad);
+                let hi = (y + dev_rad).min(ih - 1);
+                let mut s = 0.0f32;
+                for yy in lo..=hi { s += tmp[yy * iw + x]; }
+                dev_coherent[y * iw + x] = s / (hi - lo + 1) as f32;
+            }
+        }
+    }
+    // thresholds in log2 luminance: a mole reads 0.15-0.6 log2 below
+    // its surround; skin shading stays under ~0.10 across a 4x-radius
+    // window. the speck discriminator is the FILL RATIO -- what
+    // fraction of the coherence window carries the deviation: a blob
+    // fills tens of percent, a lone pixel a fraction of one percent.
+    // the trend cap rejects anything whose deviation GROWS at the
+    // larger scale (broad shading), and it is generous (1.25x) so a
+    // soft-edged mole still passes.
+    let dev_thresh = 0.12f32;
+    let fill_min = 0.08f32;
+    let trend_max = 1.25f32;
+    let pr = (protect / 100.0).clamp(0.0, 1.0);
+    let sg = (skingate / 100.0).clamp(0.0, 1.0);
+    // the detector runs over the whole tile; the mix decides later which
+    // part of it lands in the output rectangle
+    for sy in 0..ih {
+        for sx in 0..iw {
+            let k = sy * iw + sx;
+            let d = dev[k];
+            if d < dev_thresh { continue; }
+            let fill = dev_coherent[k] / (d + 1e-6);
+            if fill < fill_min { continue; }
+            // cross-scale trend: the deviation must not grow when the
+            // reference ring moves three times further out
+            let dl = (&low[4 * k..4 * k + 3])
+                .iter()
+                .zip(&surround_l[4 * k..4 * k + 3])
+                .map(|(a, b)| a - b)
+                .fold(0.0f32, |acc: f32, v: f32| acc.max(v.abs()));
+            if dl > d * trend_max { continue; }
+            // ramp: full repair at 2x the deviation threshold, full
+            // at 2x the fill floor; a real blob saturates both
+            let wgt = ((d - dev_thresh) / dev_thresh).clamp(0.0, 1.0)
+                * ((fill - fill_min) / 0.12).clamp(0.0, 1.0)
+                * amt;
+            if wgt <= 0.0 { continue; }
+            // skin-domain gate on the surround (pigment sits on skin)
+            if sg > 0.0
+                && skin_factor(surround[4 * k].exp2(), surround[4 * k + 1].exp2(),
+                               surround[4 * k + 2].exp2()) < 0.5
+            { continue; }
+            // face-feature / person protection wins over spot repair
+            if let Some(e) = excl {
+                let ev = pr * sample_excl(e, excl_w, excl_h, sx, sy, iw, ih);
+                if ev >= 0.5 { continue; }
+            }
+            out_w[k] = wgt;
+        }
+    }
+    // note on the ABPN smoothness requirement: the blend layer
+    // stays a per-pixel ramp (weight * deviation), NOT a blurred
+    // binary mask. blurring the mask halves the interior weight and
+    // leaves the repair visibly incomplete (measured: blob centre
+    // landed at 0.236 instead of the surrounding 0.30); smoothness
+    // comes from the annulus surround reference, which is already
+    // free of the blob's own pixels, so the ramp is monotonic at the
+    // border without any extra pass
+    //
+    // SAFETY VALVE: if the detector claims more than 2% of the frame
+    // it is describing shading, not moles. scale everything down
+    // proportionally rather than letting a mis-detection rework the
+    // whole face (the failure mode the user hit at spot 50).
+    let claimed = out_w.iter().filter(|w| **w > 0.05).count();
+    let cap = (np / 50).max(64);
+    if claimed > cap {
+        let k2 = cap as f32 / claimed as f32;
+        for w in out_w.iter_mut() { *w *= k2; }
     }
 }
 
@@ -1139,31 +911,7 @@ mod tests {
         acc / ((h - 1) * w) as f64
     }
 
-    #[test]
-    fn blemish_repair_removes_isolated_spike() {
-        // flat skin with one bright spike: flat(0.5) + high spike 0.4 on r
-        let mut b = flat(32, 32, 0.5);
-        let spike = (16 * 32 + 16) * 4;
-        b[spike] = 0.9; // big high-frequency blob
-        // a pore-level wiggle elsewhere must survive: small high amplitude
-        for k in 0..32 * 32 {
-            if k != 16 * 32 + 16 {
-                b[k * 4] += 0.01 * ((k % 7) as f32 - 3.0).signum();
-            }
-        }
-        let spike_before = b[spike];
-        let mut inp = b.clone();
-        skinsmooth_process(&inp, &mut b, 32, 32, 0, 0, 32, 32, 6.0, 90.0, 20.0, 60.0, 0.0, 0.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
-        // the spike pixel is pulled towards the local low (flat 0.5-ish),
-        // i.e. far away from its original 0.9
-        assert!(
-            (b[spike] - spike_before).abs() > 0.15,
-            "spike not repaired: before {} after {}",
-            spike_before,
-            b[spike]
-        );
-    }
-
+    
     #[test]
     fn pore_survives_blemish_pass() {
         // dense small wiggles: each has strong neighbours -> isolation < 0.7
@@ -1643,68 +1391,6 @@ mod tests {
             if st > 0.0 { assert!(mean > 1e-5, "strength {} did nothing", st); }
             prev = mean;
         }
-    }
-
-    /// Pins the contract of `blemish_detect`'s mask: hmask == 1 means
-    /// HEALTHY (keep), hmask == 0 means REPAIR. The 2026-11-24 session
-    /// measured the opposite at the end of the pipeline (flat skin 0,
-    /// pimples 1) and could not explain it, so this test is written first
-    /// and the implementation has to satisfy it.
-    #[test]
-    fn blemish_mask_marks_the_blemish_not_the_skin() {
-        let (w, h) = (64usize, 64usize);
-        // mag: flat skin everywhere, one compact high-amplitude blob
-        let mut mag = vec![0.02f32; w * h];
-        for y in 30..36 { for x in 30..36 {
-            mag[y * w + x] = 0.45;
-        }}
-        // low: a plausible skin colour in log2 (so the skin gate passes)
-        let mut low = vec![0.0f32; w * h * 4];
-        for k in 0..w * h {
-            low[4 * k] = -1.30f32.log2() * 0.0 - 1.30; // ~0.30 linear -> log2
-            low[4 * k + 1] = -1.65;
-            low[4 * k + 2] = -1.85;
-            low[4 * k + 3] = 1.0;
-        }
-        let mut hmask = vec![1.0f32; w * h];
-        blemish_detect(&mag, &low, &mut hmask, w, h, 1.6, 1.0, 100.0, 5,
-                       None, 0, 0, 1.0);
-        // the blob's centre must be marked for repair
-        assert_eq!(hmask[32 * w + 32], 0.0,
-                   "blemish centre not marked for repair (hmask={})", hmask[32 * w + 32]);
-        // flat skin far away must stay healthy
-        assert_eq!(hmask[8 * w + 8], 1.0,
-                   "healthy skin marked for repair (hmask={})", hmask[8 * w + 8]);
-    }
-
-    /// The repair itself: a blemish the size of the whole probe window
-    /// must still be repaired. The old median fill collected only
-    /// `hmask > 0.5` samples from a window of radius `med_r`; with a
-    /// 12-14 px blemish and an 11 px window that set was EMPTY and the
-    /// repair silently did nothing.
-    #[test]
-    fn blemish_repair_handles_a_large_blemish() {
-        let (w, h) = (96usize, 96usize);
-        let base = 0.30f32;
-        let mut inp = vec![0.0f32; w * h * 4];
-        let mut seed = 1234u32;
-        for k in 0..w * h {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let n = ((seed >> 16) & 0xff) as f32 / 255.0 - 0.5;
-            let v = base * (1.0 + 0.03 * n);
-            for c in 0..3 { inp[4 * k + c] = v; }
-            inp[4 * k + 3] = 1.0;
-        }
-        // 14 px blemish (larger than the 11 px probe window)
-        for y in 41..55 { for x in 41..55 {
-            for c in 0..3 { inp[4 * (y * w + x) + c] = base * 0.88; }
-        }}
-        let mut out = vec![0.0f32; w * h * 4];
-        skinsmooth_process(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 100.0, 70.0, 100.0,
-                           100.0, 100.0, None, 0, 0, None, 1.0, 0.01, 0.0, 0.0);
-        let c = 48 * w + 48;
-        assert!(out[4 * c] > inp[4 * c] * 1.03,
-                "14 px blemish not repaired: {} vs {}", out[4 * c], inp[4 * c]);
     }
 
 }

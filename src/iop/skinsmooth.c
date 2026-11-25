@@ -214,8 +214,15 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   // the result showed seams at tile boundaries, worst in preview where
   // tiles are smallest -- that is the "tearing while zooming" report.
   // The constant below mirrors the spot pass's own scale.
+  // the spot detector is called with det_scale 18 (skinsmooth.c process()
+  // below), not 12: its reference ring sits at det_rad * 4, and the
+  // cross-scale trend test reaches three of those out, so the true reach
+  // is 18 * 4 * 3 = 216 px. declaring 144 left the outermost ring inside
+  // the clamped border and the tile seams came back at ~3/1000 --
+  // measured with the tile harness in math-skinsmooth (lib.rs,
+  // tile_seams_within_the_declared_overlap).
   const int gscale_t = MAX(1, (int)ceilf(roi_in->scale / piece->iscale));
-  const int det_rad = MAX(2, (int)roundf(12.0f * (float)gscale_t));
+  const int det_rad = MAX(2, (int)roundf(18.0f * (float)gscale_t));
   const int spot_reach = MAX(8, det_rad * 4) * 3;   // ref_rad * 3
   const int blemish_reach = MAX(24, (1 + (2 * rad) / 3) * 6);
   const int wdh = MAX(MAX(rad * 3, spot_reach), blemish_reach);

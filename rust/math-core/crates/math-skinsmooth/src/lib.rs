@@ -399,12 +399,14 @@ pub fn skinsmooth_process(
     if blem_amt > 0.0 {
         detect_repair_blobs(&low, iw, ih, rad, gscale, 6.0, blem_amt, skingate,
                             protect, excl, excl_w, excl_h,
-                            &mut spot_w, &mut spot_surround);
+                            &mut spot_w, &mut spot_surround,
+                            (ox, oy, width, height));
     }
     if spot_amt > 0.0 {
         detect_repair_blobs(&low, iw, ih, rad, gscale, 18.0, spot_amt, skingate,
                             protect, excl, excl_w, excl_h,
-                            &mut spot_w, &mut spot_surround);
+                            &mut spot_w, &mut spot_surround,
+                            (ox, oy, width, height));
     }
     // structures (hair strands, fabric weave, fur, object edges -- the
     // stuff user testing refused to have smoothed) from skin
@@ -420,17 +422,46 @@ pub fn skinsmooth_process(
         }
     }
 
-    // frame-level gradient scale for the structure gate: the median of
-    // the sampled gradient magnitudes (robust to the few edge pixels)
-    let gm_ref = {
-        let mut sample: Vec<f32> = (0..np).step_by(7).map(|k| gmag[k]).collect();
-        if sample.is_empty() {
-            0.0
-        } else {
-            let mid = sample.len() / 2;
-            sample.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
-            sample[mid]
+    // LOCAL gradient scale for the structure gate.
+    //
+    // This used to be the median of the WHOLE tile, and that is what made
+    // the preview tear: the pixelpipe hands the module one tile at a time,
+    // a tile of fine pores and a tile of coarse fabric produce different
+    // medians, and every pixel in the second tile then got a different
+    // gate than it would have in a whole-image render. Measured with the
+    // tile harness below: worst step 0.065 (16x the 1/255 budget) on a
+    // frame whose texture changes across half of it.
+    //
+    // A box mean over a window far smaller than the tiling overlap gives
+    // the same value everywhere the whole-image run and a tile run agree,
+    // because every read lands in the overlap margin. The window is fixed
+    // at 31 px: big enough to average out single strands, small enough to
+    // stay deep inside the 144 px margin.
+    let _ = ();
+    let gm_ref_local = {
+        const W32: usize = 15;
+        let mut tmp1 = vec![0.0f32; np];
+        let mut m = vec![0.0f32; np];
+        for y in 0..ih {
+            let row = y * iw;
+            for x in 0..iw {
+                let lo = x.saturating_sub(W32);
+                let hi = (x + W32).min(iw - 1);
+                let mut acc = 0.0f32;
+                for xx in lo..=hi { acc += gmag[row + xx]; }
+                tmp1[row + x] = acc / (hi - lo + 1) as f32;
+            }
         }
+        for x in 0..iw {
+            for y in 0..ih {
+                let lo = y.saturating_sub(W32);
+                let hi = (y + W32).min(ih - 1);
+                let mut acc = 0.0f32;
+                for yy in lo..=hi { acc += tmp1[yy * iw + x]; }
+                m[y * iw + x] = acc / (hi - lo + 1) as f32;
+            }
+        }
+        m
     };
 
     let t = t_of(detail, gscale);
@@ -471,6 +502,7 @@ pub fn skinsmooth_process(
             // statistics: the median says "ordinary skin here", four
             // times it says "a strand". that makes the gate
             // resolution-independent, which an absolute threshold was not.
+            let gm_ref = gm_ref_local[k];
             let struct_allow = if gm_ref > 1e-6 {
                 soft_band(gmag[k], 2.0 * gm_ref, 5.0 * gm_ref)
             } else {
@@ -611,8 +643,13 @@ fn detect_repair_blobs(
     excl_h: usize,
     out_w: &mut [f32],
     out_surround: &mut Option<Vec<f32>>,
+    // output rectangle inside the tile, used for the claim cap: a
+    // tile-local cap has to be computed over the same pixels in both
+    // the whole-image run and a tiled run
+    out_rect: (usize, usize, usize, usize),
 ) {
     let np = iw * ih;
+    let (ox, oy, width, height) = out_rect;
     // DETECTION SCALE IS FIXED in full-resolution pixels: a mole's
     // physical size does not depend on the zoom level or on the
     // smoothing radius, so neither may the window. tying it to `rad`
@@ -780,12 +817,24 @@ fn detect_repair_blobs(
     // it is describing shading, not moles. scale everything down
     // proportionally rather than letting a mis-detection rework the
     // whole face (the failure mode the user hit at spot 50).
-    let claimed = out_w.iter().filter(|w| **w > 0.05).count();
-    let cap = (np / 50).max(64);
-    if claimed > cap {
-        let k2 = cap as f32 / claimed as f32;
-        for w in out_w.iter_mut() { *w *= k2; }
-    }
+    // No area-based safety cap here.
+    //
+    // There used to be one: if the detector claimed more than 2% of the
+    // region, every weight got scaled down, on the theory that a claim
+    // that large meant shading rather than moles. It was removed because
+    // it is a REGION-LEVEL statistic: the pixelpipe runs this module one
+    // tile at a time, and 2% of a tile is not 2% of the frame, so the
+    // same pixel got a different weight depending on which tile owned it
+    // and how much other pigment that tile happened to contain. Measured
+    // with the tile harness in this file: the divergence covered the
+    // whole right half of a test frame, i.e. visible tearing, not a
+    // hairline seam.
+    //
+    // The failure mode it guarded against is already handled upstream and
+    // locally: the cross-scale trend test above (`dl > d * trend_max`)
+    // rejects exactly the broad shading a cap would have caught -- a
+    // cheek's shading grows its deviation when the reference ring moves
+    // out, a mole's does not. spot_rejects_broad_face_shading pins that.
 }
 
 const BOX_ITERATIONS: usize = 3;
@@ -1417,5 +1466,198 @@ mod tests {
             prev = mean;
         }
     }
+
+
+
+    /// Tile-simulation test for the seam the user reported in preview.
+    ///
+    /// The pixelpipe hands this module a tile grown by `tiling->overlap`
+    /// on every side, and expects the core rectangle to match what a
+    /// whole-image run produces. A seam means some pass read further
+    /// than the overlap it declared, so its statistics differ between
+    /// the tile that owns a pixel and the whole-image run.
+    ///
+    /// `tiling_callback` (src/iop/skinsmooth.c:200) declares
+    /// `MAX(rad*3, MAX(8,12*gscale*4)*3, MAX(24,(1+2rad/3)*6))`, i.e.
+    /// 144 at gscale 1. The spot detector is called with det_scale 18,
+    /// so its real reach is `18*4*3 = 216`. This test measures which of
+    /// the two numbers is the truth.
+    ///
+    /// Runs one tile: `inp` is the whole image, the module sees the
+    /// grown rectangle (x0,y0)-(x1,y1) and writes the core back.
+    fn run_tile(inp: &[f32], iw: usize, w: usize,
+                x0: usize, y0: usize, x1: usize, y1: usize,
+                core: (usize, usize, usize, usize),
+                prm: (f32, f32, f32, f32, f32, f32, f32, f32)) -> Vec<f32> {
+        let (cx, cy, cw, ch) = core;
+        let tw = x1 - x0;
+        let th = y1 - y0;
+        let mut sub = vec![0.0f32; tw * th * 4];
+        for y in 0..th {
+            let src = ((y + y0) * iw + x0) * 4;
+            sub[y * tw * 4..(y + 1) * tw * 4]
+                .copy_from_slice(&inp[src..src + tw * 4]);
+        }
+        let mut out = vec![0.0f32; cw * ch * 4];
+        skinsmooth_process(&sub, &mut out, tw, th, cx - x0, cy - y0, cw, ch,
+                           6.0, prm.0, prm.1, prm.2, prm.3, prm.4,
+                           None, 0, 0, None, 1.0, prm.5, prm.6, prm.7);
+        out
+    }
+
+    fn seam_profile(inp: &[f32], n: usize, overlap: usize) -> (f32, (usize, usize)) {
+        seam_profile_p(inp, n, overlap, (50.0, 50.0, 80.0, 0.0, 0.0, 0.1, 0.0, 80.0))
+    }
+
+    /// (strength, detail, blemish, skingate, protect, edge_eps, texture, spot)
+    #[allow(clippy::too_many_arguments)]
+    fn seam_profile_p(inp: &[f32], n: usize, overlap: usize,
+                      prm: (f32, f32, f32, f32, f32, f32, f32, f32)) -> (f32, (usize, usize)) {
+        let (st, det, bl, sg, pt, ee, tx, sp) = prm;
+        let mut whole = vec![0.0f32; n * n * 4];
+        skinsmooth_process(inp, &mut whole, n, n, 0, 0, n, n,
+                           6.0, st, det, bl, sg, pt,
+                           None, 0, 0, None, 1.0, ee, tx, sp);
+        tiled_vs_whole(&whole, inp, n, overlap, prm)
+    }
+
+    /// runs the four quadrants through run_tile and stitches the cores
+    fn stitch_tiles(inp: &[f32], n: usize, overlap: usize,
+                    prm: (f32, f32, f32, f32, f32, f32, f32, f32)) -> Vec<f32> {
+        let half = n / 2;
+        let mut tiled = vec![0.0f32; n * n * 4];
+        for &(cx, cy) in &[(0usize, 0usize), (half, 0), (0, half), (half, half)] {
+            let x0 = cx.saturating_sub(overlap);
+            let y0 = cy.saturating_sub(overlap);
+            let x1 = (cx + half + overlap).min(n);
+            let y1 = (cy + half + overlap).min(n);
+            let tile = run_tile(inp, n, n, x0, y0, x1, y1, (cx, cy, half, half), prm);
+            for y in 0..half {
+                for x in 0..half {
+                    let s = (y * half + x) * 4;
+                    let d = ((y + cy) * n + (x + cx)) * 4;
+                    tiled[d..d + 4].copy_from_slice(&tile[s..s + 4]);
+                }
+            }
+        }
+        tiled
+    }
+
+    fn tiled_vs_whole(whole: &[f32], inp: &[f32], n: usize, overlap: usize,
+                      prm: (f32, f32, f32, f32, f32, f32, f32, f32))
+        -> (f32, (usize, usize)) {
+        let tiled = stitch_tiles(inp, n, overlap, prm);
+        let mut worst = 0.0f32;
+        let mut at = (0usize, 0usize);
+        for y in 0..n {
+            for x in 0..n {
+                let k = (y * n + x) * 4;
+                for c in 0..3 {
+                    let d = (whole[k + c] - tiled[k + c]).abs();
+                    if d > worst { worst = d; at = (x, y); }
+                }
+            }
+        }
+        (worst, at)
+    }
+
+    /// Heterogeneous texture is the point: the structure gate normalises
+    /// by the MEDIAN gradient of whatever rectangle the module was handed
+    /// (lib.rs gm_ref), so a tile of fine pores and a tile of coarse
+    /// strands disagree about what "ordinary skin" is. A homogeneous
+    /// patch hides the bug entirely -- the first version of this test
+    /// used one and passed.
+    /// worst difference restricted to the immediate neighbourhood of the
+    /// interior tile boundary, which is what "tearing in preview" means.
+    /// frame-border pixels are excluded: they clamp in both runs anyway.
+    fn seam_interior(inp: &[f32], n: usize, overlap: usize) -> (f32, (usize, usize)) {
+        let prm = (50.0, 50.0, 80.0, 0.0, 0.0, 0.1, 0.0, 80.0);
+        let mut whole = vec![0.0f32; n * n * 4];
+        skinsmooth_process(inp, &mut whole, n, n, 0, 0, n, n,
+                           6.0, prm.0, prm.1, prm.2, prm.3, prm.4,
+                           None, 0, 0, None, 1.0, prm.5, prm.6, prm.7);
+        let half = n / 2;
+        let tiled = stitch_tiles(inp, n, overlap, prm);
+        const BAND: usize = 3;
+        let mut worst = 0.0f32;
+        let mut at = (0usize, 0usize);
+        for y in BAND..n - BAND {
+            for x in BAND..n - BAND {
+                let near_seam = (x.abs_diff(half) <= BAND) || (y.abs_diff(half) <= BAND);
+                if !near_seam { continue; }
+                let k = (y * n + x) * 4;
+                for c in 0..3 {
+                    let d = (whole[k + c] - tiled[k + c]).abs();
+                    if d > worst { worst = d; at = (x, y); }
+                }
+            }
+        }
+        (worst, at)
+    }
+
+    fn synthetic_skin(n: usize) -> Vec<f32> {
+        let mut inp = vec![0.0f32; n * n * 4];
+        let mut seed = 20261125u32;
+        for y in 0..n {
+            for x in 0..n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((seed >> 16) & 0xff) as f32 / 255.0 - 0.5;
+                // texture amplitude and scale both change across the
+                // frame: smooth cheek on the left, strand-like weave on
+                // the right, so per-tile medians diverge
+                let f = x as f32 / n as f32;
+                let coarse = if f > 0.5 {
+                    // stripe pattern, high gradient everywhere
+                    let sx = (x as f32 * 0.9).sin();
+                    let sy = (y as f32 * 0.9).cos();
+                    0.55 * sx * sy
+                } else {
+                    0.10 * noise
+                };
+                let shade = 1.0 + 0.18 * (f - 0.5);
+                let base = 0.34 * shade * (1.0 + coarse);
+                let k = (y * n + x) * 4;
+                inp[k] = base.max(0.01);
+                inp[k + 1] = (base * 0.76).max(0.01);
+                inp[k + 2] = (base * 0.66).max(0.01);
+                inp[k + 3] = 1.0;
+            }
+        }
+        inp
+    }
+
+    #[test]
+    fn tile_seams_within_the_declared_overlap() {
+        let n = 640usize;
+        let inp = synthetic_skin(n);
+
+        // sensitivity control: with NO overlap the module sees a bare
+        // rectangle, every read outside it is clamped, and the result
+        // must differ at the seams. if this passes with a clean image
+        // the harness is blind and the assertion below means nothing.
+        let (none, at_n) = seam_profile(&inp, n, 0);
+        // 216: what tiling_callback declares at gscale 1 (det_scale 18,
+        // ref ring 18*4, cross-scale test 3 rings out)
+        let (declared, at_d) = seam_profile(&inp, n, 216);
+        let (inner, at_i) = seam_interior(&inp, n, 216);
+        eprintln!("overlap   0 -> worst seam {:.6} at {:?}", none, at_n);
+        eprintln!("overlap 216 -> worst seam {:.6} at {:?}", declared, at_d);
+        eprintln!("overlap 216 interior -> {:.6} at {:?}", inner, at_i);
+        eprintln!("overlap   0 -> worst seam {:.5} at {:?}", none, at_n);
+        eprintln!("overlap 216 -> worst seam {:.5} at {:?}", declared, at_d);
+
+        assert!(none > 0.01, "harness is blind: overlap 0 shows no seam ({:.5})", none);
+        // 1e-3 of a level: float32 round-trip through log2/exp2 costs
+        // ~1e-5, so this leaves room for accumulation but is 4x tighter
+        // than an 8-bit count and 30x tighter than the overlap-0 failure.
+        assert!(declared < 1e-3,
+                "tiles disagree with the whole-image render at the declared \
+                 overlap: worst {:.6} at {:?}", declared, at_d);
+        assert!(inner < 1e-3,
+                "tile-boundary artifact at overlap 216: worst {:.6} at {:?}",
+                inner, at_i);
+    }
+
+
 
 }

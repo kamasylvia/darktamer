@@ -389,9 +389,20 @@ pub fn skinsmooth_process(
     // pimple measures 0.11, so the amplitude-only path could never work
     // (it marked 16.5% of the frame as "blemishes"). The cross-scale
     // deviation test below is the one validated on real photos.
-    let repair_amt = spot_amt.max(blem_amt);
-    if repair_amt > 0.0 {
-        detect_repair_blobs(&low, iw, ih, rad, gscale, repair_amt, skingate,
+    // Two scales, two sliders. A pimple is 3-15 px, a mole 20-80 px, and a
+    // single window tuned for one misses the other (measured: the 12 px
+    // compromise marked 3.2% of the frame for `blemish` alone while the
+    // large-blob test needed a window the pimple could not fill). Each
+    // slider runs the detector at its own physical scale and the per-pixel
+    // result keeps whichever fired stronger, together with that scale's
+    // ring reference.
+    if blem_amt > 0.0 {
+        detect_repair_blobs(&low, iw, ih, rad, gscale, 6.0, blem_amt, skingate,
+                            protect, excl, excl_w, excl_h,
+                            &mut spot_w, &mut spot_surround);
+    }
+    if spot_amt > 0.0 {
+        detect_repair_blobs(&low, iw, ih, rad, gscale, 18.0, spot_amt, skingate,
                             protect, excl, excl_w, excl_h,
                             &mut spot_w, &mut spot_surround);
     }
@@ -591,6 +602,7 @@ fn detect_repair_blobs(
     ih: usize,
     rad: usize,
     gscale: f32,
+    det_scale: f32,
     amt: f32,
     skingate: f32,
     protect: f32,
@@ -607,7 +619,7 @@ fn detect_repair_blobs(
     // made the darkroom preview and the export detect different sets
     // of blobs (the user-visible bug: zooming changed the result).
     // gscale maps the constant onto the current roi.
-    let det_rad = ((12.0 * gscale).round() as usize).max(2);
+    let det_rad = ((det_scale * gscale).round() as usize).max(2);
     let ref_rad = (det_rad * 4).max(8);
     let core_rad = det_rad;
     let mut wide = low.to_vec();
@@ -627,7 +639,12 @@ fn detect_repair_blobs(
                 .min(8.0);
         }
     }
-    *out_surround = Some(surround.clone());
+    // allocate the shared target buffer once; per-pixel writes below keep
+    // the reference that belongs to whichever scale won that pixel
+    let fresh = out_surround.is_none();
+    if fresh {
+        *out_surround = Some(vec![0.0f32; np * 4]);
+    }
 
     // CROSS-SCALE TREND (the discrimination from Liu et al., JCST
     // 2009: pores and blemishes differ by how energy moves across
@@ -739,7 +756,15 @@ fn detect_repair_blobs(
                 let ev = pr * sample_excl(e, excl_w, excl_h, sx, sy, iw, ih);
                 if ev >= 0.5 { continue; }
             }
-            out_w[k] = wgt;
+            // keep the stronger hit across scales; `out_surround` is written
+            // once for this scale above, and a weaker hit must not replace a
+            // stronger one's reference
+            if wgt > out_w[k] {
+                out_w[k] = wgt;
+                if let Some(sv) = out_surround.as_mut() {
+                    for c in 0..3 { sv[4 * k + c] = surround[4 * k + c]; }
+                }
+            }
         }
     }
     // note on the ABPN smoothness requirement: the blend layer

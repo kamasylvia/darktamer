@@ -730,7 +730,7 @@ static void _region_stats(JsonArray *arr, const int mw, const int mh, float *cx,
 // upper LASH band sits ABOVE the eye contour, outside a contour-hugging
 // disc, and that is exactly what user testing flagged as unprotected.
 static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mask,
-                          const gboolean is_eye)
+                          const gboolean is_eye, const float face_diag)
 {
   float cx, cy, diag, hh;
   _region_stats(arr, mw, mh, &cx, &cy, &diag, &hh);
@@ -741,14 +741,27 @@ static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mas
     // lash band: ABOVE the contour toward the brow in image space, i.e.
     // SMALLER raster rows (cy is already in flipped row space)
     // protective halo. The eye contour itself only covers lids and the
-    // eyeball; user testing showed the smoothing still softened the skin
-    // immediately around them ("eyes not protected enough"), and the
-    // under-eye boost band deliberately reaches 0.038 of the frame height
-    // below the contour -- so the protection has to extend at least that
-    // far or the two features fight each other. 1.05x the contour
-    // diagonal as a halo, plus the lash band above.
-    _splat_disc(mask, mw, mh, cx, cy, 1.05f * diag);
-    _splat_disc(mask, mw, mh, cx, cy - 0.45f * hh * mh, 0.85f * diag);
+    // eyeball; three rounds of user testing still called the eye area
+    // under-protected, and the reason is that the halo was sized from
+    // the EYE, not from the FACE. An eye contour is ~0.03 of the frame
+    // diagonal, so a 1.05x halo covered barely a lash line, while the
+    // under-eye boost band below reaches 0.038 of the FRAME height --
+    // the protection ended roughly where the boost began, and small
+    // faces lost the overlap entirely.
+    //
+    // Size it from the face contour instead: 0.30 of the face diagonal
+    // is about an eye socket plus its surround, which holds the lid, the
+    // lashes, the upper cheek and the inner corner where the nose meets
+    // the eye -- the three places the user pointed at. It scales with
+    // the subject rather than with the frame. The floor keeps a tiny eye
+    // from collapsing the halo to nothing, and the eye-relative term
+    // keeps a large eye from getting a proportionally small halo.
+    {
+      const float halo = MAX(MAX(1.45f * diag, 0.30f * face_diag), 0.012f * (float)mw);
+      _splat_disc(mask, mw, mh, cx, cy, halo);
+      // brow / lash band above the eye, same scale
+      _splat_disc(mask, mw, mh, cx, cy - 0.55f * hh * mh, 0.85f * halo);
+    }
   }
 }
 
@@ -827,6 +840,10 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
       JsonObject *regs = json_object_get_object_member(faceo, "regions");
       if(!regs) continue;
       JsonArray *contour = json_object_get_array_member(regs, "faceContour");
+      // face diagonal, also used to size the eye halo: 0 without a
+      // contour, in which case the halo falls back to its eye-relative
+      // size
+      float fdiag_eye = 0.0f;
       if(contour && json_array_get_length(contour) >= 3)
       {
         _fill_polygon(contour, emw, emh, face);
@@ -835,6 +852,7 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
         memcpy(face_core, face, (size_t)emw * emh * sizeof(float));
         float fcx, fcy, fdiag, fhh;
         _region_stats(contour, emw, emh, &fcx, &fcy, &fdiag, &fhh);
+        fdiag_eye = fdiag;
         const float dil = MAX(3.0f, 0.10f * fdiag);
         const guint n = json_array_get_length(contour);
         for(guint i = 0; i < n; i++)
@@ -853,7 +871,8 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
         if(pts)
           _splat_region(pts, emw, emh, m,
                         strcmp(regions[ri], "leftEye") == 0
-                          || strcmp(regions[ri], "rightEye") == 0);
+                          || strcmp(regions[ri], "rightEye") == 0,
+                        fdiag_eye);
       }
       // under-eye / nasolabial BOOST bands (Ali's mask2, inverted): the
       // attenuation runs STRONGER there, not weaker -- infraorbital and
@@ -959,6 +978,15 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
       }
     }
   }
+  // protection outranks the boost band. The under-eye band reaches
+  // 0.038 of the frame height below the eye contour, and without this
+  // it re-opened exactly the skin the eye halo above protects (measured:
+  // the halo edge and the band edge landed within one pixel of each
+  // other on a 0.15 frame-height face). A pixel is either protected or
+  // boosted, never both.
+  for(size_t k = 0; k < (size_t)emw * emh; k++)
+    if(m[k] > 0.5f) boostm[k] = 0.0f;
+
   if(have_face)
   {
     // strand ring: the band around the oval (hairline stubble, jaw

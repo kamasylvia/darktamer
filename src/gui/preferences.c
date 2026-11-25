@@ -739,6 +739,55 @@ static void init_tab_general(GtkWidget *dialog,
 
 ///////////// end of gui and theme language selection
 
+#ifdef __APPLE__
+// the single entry point for this fork's Apple-only features; the toggle is
+// the same conf key the image loader reads, so no extra plumbing
+static void init_tab_apple(GtkWidget *stack)
+{
+  GtkWidget *container = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *grid = gtk_grid_new();
+  gtk_grid_set_row_spacing(GTK_GRID(grid), DT_PIXEL_APPLY_DPI(3));
+  gtk_grid_set_column_spacing(GTK_GRID(grid), DT_PIXEL_APPLY_DPI(5));
+  gtk_widget_set_valign(grid, GTK_ALIGN_START);
+  int line = 0;
+
+  dt_gui_box_add(container, grid);
+  gtk_stack_add_titled(GTK_STACK(stack), container, "apple", _("Apple"));
+
+  dt_gui_preferences_bool(GTK_GRID(grid), "plugins/imageio/ciraw", 0, line, FALSE);
+  line++;
+
+  GtkWidget *hint = gtk_label_new(
+    _("optional decode backend; a change takes effect when the image is\n"
+      "reopened; not all cameras are supported"));
+  gtk_label_set_xalign(GTK_LABEL(hint), .0);
+  gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+  gtk_style_context_add_class(gtk_widget_get_style_context(hint), "dim-label");
+  gtk_grid_attach(GTK_GRID(grid), hint, 0, line++, 2, 1);
+
+  GtkWidget *lbox = dt_gui_hbox(gtk_label_new(_("apple backends")));
+  gtk_widget_set_name(lbox, "pref_section");
+  gtk_grid_attach(GTK_GRID(grid), lbox, 0, line++, 2, 1);
+
+  static const char *backends[] = {
+    N_("CoreImage RAW decoding: Neural Engine demosaic and denoise through CIRAW,"
+       " controlled by plugins/imageio/ciraw above"),
+    N_("Vision analysis: face contours, body pose joints and the subject mask"
+       " (always on; used by reshape, skinsmooth and skinmask)"),
+    N_("neural network models, including the face parsing behind the skin mask:"
+       " plugins/ai/enabled must be on and plugins/ai/provider selects the"
+       " backend; auto probes the platform candidates, CoreML among them on macOS"),
+  };
+  for(guint i = 0; i < G_N_ELEMENTS(backends); i++)
+  {
+    GtkWidget *label = gtk_label_new(_(backends[i]));
+    gtk_label_set_xalign(GTK_LABEL(label), .0);
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(label), "dim-label");
+    gtk_grid_attach(GTK_GRID(grid), label, 0, line++, 2, 1);
+  }
+}
+#endif
 
 void dt_gui_preferences_show()
 {
@@ -785,6 +834,9 @@ void dt_gui_preferences_show()
   init_tab_lua(_preferences_dialog, stack);
 #endif
   init_tab_mcp(_preferences_dialog, stack);
+#ifdef __APPLE__
+  init_tab_apple(stack);
+#endif
 
   gtk_widget_show_all(_preferences_dialog);
 

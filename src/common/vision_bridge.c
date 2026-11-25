@@ -96,6 +96,45 @@ static void _vision_cache_paths(const char *key, char *json_path, char *mask_pat
   snprintf(skin_path, size, "%s/%s.skin", dir, key);
 }
 
+// Persist the skin map the BiSeNet pass produced.
+//
+// Until now the parser ran inside dt_vision_get_exclusion_mask(), after
+// dt_vision_analyze() had already returned from its cache, so the result
+// lived in memory only: every restart, and every pipe that rebuilt its
+// piece data, paid for a full ONNX run again. This writes it where the
+// analyzer's own cache looks for it.
+//
+// Quantized to one byte per pixel, following lightcraft's SegMask
+// (crates/develop/src/segmask.rs): 512x288 becomes 147 KB instead of
+// 590 KB of floats, which matters because the vision cache is pruned by
+// size and this is the largest thing in it. The consumer samples with
+// bilinear interpolation, so 1/255 of a level is far below anything the
+// mask decides.
+static void _vision_write_skin(const char *skin_path, const float *skin,
+                               const int w, const int h)
+{
+  if(!skin || w < 1 || h < 1) return;
+  const size_t n = (size_t)w * h;
+  uint8_t *q = g_try_malloc(n);
+  if(!q) return;
+  for(size_t k = 0; k < n; k++)
+  {
+    const float v = CLAMP(skin[k], 0.0f, 1.0f);
+    q[k] = (uint8_t)(v * 255.0f + 0.5f);
+  }
+  gchar *tmps = g_strdup_printf("%s.tmp.%d", skin_path, (int)getpid());
+  FILE *f = g_fopen(tmps, "wb");
+  if(f)
+  {
+    const int32_t dims[3] = { w, h, 1 };   // 1 = one byte per pixel
+    if(fwrite(dims, sizeof(int32_t), 3, f) == 3 && fwrite(q, 1, n, f) == n)
+      g_rename(tmps, skin_path);
+    fclose(f);
+  }
+  g_free(tmps);
+  g_free(q);
+}
+
 // delete oldest files until the dir is under quota
 static int _fentry_cmp(const void *a, const void *b)
 {
@@ -268,25 +307,57 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
           fclose(f);
         }
       }
-      if(g_stat(skin_path, &st) == 0 && st.st_size > 8)
+      if(g_stat(skin_path, &st) == 0 && st.st_size > 16)
       {
         FILE *f = g_fopen(skin_path, "rb");
         if(f)
         {
-          int32_t dims[2] = { 0, 0 };
-          if(fread(dims, sizeof(int32_t), 2, f) == 2 && dims[0] > 0 && dims[1] > 0)
+          // two formats: the original {w, h, floats} and the quantized
+          // {w, h, 1, bytes} this now writes. The third word is the
+          // marker, so an old cache file still loads (and is rewritten
+          // on the next miss rather than being discarded).
+          int32_t dims[3] = { 0, 0, 0 };
+          const size_t rd = fread(dims, sizeof(int32_t), 3, f);
+          const int fw = dims[0], fh = dims[1];
+          if(rd >= 2 && fw > 0 && fh > 0 && (size_t)fw * fh < (size_t)1 << 26)
           {
-            const size_t n = (size_t)dims[0] * dims[1];
-            r->skin_mask = (float *)malloc(n * sizeof(float));
-            if(r->skin_mask && fread(r->skin_mask, sizeof(float), n, f) == n)
+            const size_t n = (size_t)fw * fh;
+            r->skin_mask = g_try_malloc0(n * sizeof(float));
+            if(r->skin_mask)
             {
-              r->skin_w = dims[0];
-              r->skin_h = dims[1];
-            }
-            else if(r->skin_mask)
-            {
-              free(r->skin_mask);
-              r->skin_mask = NULL;
+              if(rd == 3 && dims[2] == 1)
+              {
+                uint8_t *q = g_try_malloc(n);
+                if(q && fread(q, 1, n, f) == n)
+                {
+                  for(size_t k = 0; k < n; k++) r->skin_mask[k] = q[k] / 255.0f;
+                  r->skin_w = fw;
+                  r->skin_h = fh;
+                }
+                else
+                {
+                  g_free(r->skin_mask);
+                  r->skin_mask = NULL;
+                }
+                g_free(q);
+              }
+              else
+              {
+                // legacy float format: rewind past the two ints
+                rewind(f);
+                int32_t old[2];
+                if(fread(old, sizeof(int32_t), 2, f) == 2
+                   && fread(r->skin_mask, sizeof(float), n, f) == n)
+                {
+                  r->skin_w = fw;
+                  r->skin_h = fh;
+                }
+                else
+                {
+                  g_free(r->skin_mask);
+                  r->skin_mask = NULL;
+                }
+              }
             }
           }
           fclose(f);
@@ -1027,6 +1098,9 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
         if(p > m[(size_t)y * emw + x]) m[(size_t)y * emw + x] = p;
       }
   }
+  // set only when the parser actually runs below, so the result is
+  // persisted once instead of being rewritten on every cache hit
+  gboolean parsed_now = FALSE;
   if(!r->skin_mask && dt_skinmask_available())
   {
     // per-face ROI class maps (BiSeNet is a CelebAMask-HQ close-up
@@ -1040,6 +1114,7 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
     if(vin)
     {
       dt_skinmask_context_t *sctx = dt_skinmask_load_once();
+      parsed_now = sctx != NULL;
       JsonArray *faces_arr = json_object_get_array_member(
           json_node_get_object(json_parser_get_root(parser)), "faces");
       const guint nfaces = faces_arr ? json_array_get_length(faces_arr) : 0;
@@ -1130,6 +1205,16 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   }
   free(face);
   free(face_core);
+  // the analyzer's own cache never sees this map (it was produced after
+  // dt_vision_analyze returned), so write it here or the parser reruns
+  // on every restart
+  if(parsed_now && r->skin_mask && r->skin_w > 1 && r->skin_h > 1)
+  {
+    char _key[64], _j[PATH_MAX], _mk[PATH_MAX], _sk[PATH_MAX];
+    _vision_cache_key(path, _key, sizeof(_key));
+    _vision_cache_paths(_key, _j, _mk, _sk, sizeof(_j));
+    _vision_write_skin(_sk, r->skin_mask, r->skin_w, r->skin_h);
+  }
   if(boost) *boost = boostm;
   else free(boostm);
   if(bw) *bw = emw;

@@ -722,6 +722,19 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed skinsmooth showing torn, shifting patches in the darkroom while
+  zooming, and a different result on export. The module now always runs
+  on the CPU, so preview and export agree. Exports of large files take
+  longer for this module as a result.
+
+- Fixed skinsmooth tinting skin red: the smoothed low band added the wide
+  chroma on top of a full guided channel, which raised the red channel
+  of uniform skin by 20%.
+
+- Fixed skinsmooth's blemish and spot repair altering fabric, hair and
+  body outlines outside the face, and pulling lip and hair color into
+  the repair target.
+
 - Fixed bands of slightly wrong colors in images demosaiced with AMaZE
   whose height or width is 1 to 15 pixels more than a multiple of 128.
 

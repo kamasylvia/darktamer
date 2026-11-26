@@ -733,7 +733,9 @@ changes (where available).
 
 - Fixed skinsmooth's blemish and spot repair altering fabric, hair and
   body outlines outside the face, and pulling lip and hair color into
-  the repair target.
+  the repair target. Both sliders now find small moles and pimples on
+  the unsmoothed image, sized relative to the face, so blemish repair
+  removes a small mole without touching the hair beside it.
 
 - Fixed bands of slightly wrong colors in images demosaiced with AMaZE
   whose height or width is 1 to 15 pixels more than a multiple of 128.

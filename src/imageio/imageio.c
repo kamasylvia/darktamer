@@ -207,12 +207,12 @@ static dt_imageio_retval_t _open_rawspeed(dt_image_t *img,
                                           const char *filename,
                                           dt_mipmap_buffer_t *mbuf)
 {
-  // opt-in CIRAW backend (macOS): when enabled it gets the first attempt,
-  // because its Neural Engine demosaic is the reason to turn it on at all.
-  // Any failure falls through to rawspeed unchanged, so the default path
-  // is byte-identical to before.
+  // per-image CIRAW backend (macOS): images carrying DT_IMAGE_CIRAW try
+  // it first, because its Neural Engine demosaic is the reason to turn
+  // it on at all. Any failure falls through to rawspeed unchanged, so
+  // the default path is byte-identical to before.
 #ifdef HAVE_CIRAW
-  if(dt_imageio_ciraw_enabled())
+  if(img->flags & DT_IMAGE_CIRAW)
   {
     const dt_imageio_retval_t cr = dt_imageio_open_ciraw(img, filename, mbuf);
     if(cr == DT_IMAGEIO_OK) return cr;

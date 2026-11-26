@@ -387,6 +387,11 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img,
     if(FILTERS_ARE_4BAYER(img->buf_dsc.filters))
       img->flags |= DT_IMAGE_4BAYER;
 
+    // rawspeed decoded this buffer, so it is not CIRAW-decoded: drop the
+    // bit (set by the import default or a toggle CIRAW can't serve)
+    // rather than retrying CIRAW on every load
+    img->flags &= ~DT_IMAGE_CIRAW;
+
     if(img->buf_dsc.filters)
     {
       img->flags &= ~DT_IMAGE_LDR;
@@ -529,6 +534,10 @@ dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img,
   img->flags &= ~DT_IMAGE_LDR;
   img->flags &= ~DT_IMAGE_RAW;
   img->flags |= DT_IMAGE_S_RAW;
+  // rawspeed decoded this buffer, so it is not CIRAW-decoded: drop the
+  // bit (set by the import default or a toggle CIRAW can't serve)
+  // rather than retrying CIRAW on every load
+  img->flags &= ~DT_IMAGE_CIRAW;
 
   // actually we want to store full floats here:
   img->buf_dsc.channels = 4;

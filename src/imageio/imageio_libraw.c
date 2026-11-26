@@ -805,6 +805,9 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
     img->flags &= ~DT_IMAGE_4BAYER;
   }
 
+  // libraw decoded this buffer, so it is not CIRAW-decoded either
+  img->flags &= ~DT_IMAGE_CIRAW;
+
   if(img->buf_dsc.filters)
   {
     img->flags &= ~DT_IMAGE_LDR;

@@ -251,6 +251,41 @@ void dt_image_set_monochrome_flag(const dt_imgid_t imgid, const gboolean monochr
   _image_set_monochrome_flag(imgid, monochrome, TRUE);
 }
 
+void dt_image_set_ciraw(const dt_imgid_t imgid, const gboolean use_ciraw)
+{
+  dt_image_t *img = dt_image_cache_get(imgid, 'w');
+  if(!img)
+  {
+    dt_print(DT_DEBUG_ALWAYS,
+             "[dt_image_set_ciraw] could not get imgid=%i from cache", imgid);
+    return;
+  }
+  const gboolean changed = (use_ciraw != ((img->flags & DT_IMAGE_CIRAW) != 0));
+  if(changed)
+  {
+    if(use_ciraw)
+    {
+      img->flags |= DT_IMAGE_CIRAW;
+      img->flags &= ~DT_IMAGE_RAW;
+      img->flags |= DT_IMAGE_LDR;
+    }
+    else
+    {
+      img->flags &= ~DT_IMAGE_CIRAW;
+      img->flags &= ~DT_IMAGE_LDR;
+      img->flags |= DT_IMAGE_RAW;
+    }
+  }
+  dt_image_cache_write_release(img, DT_IMAGE_CACHE_RELAXED);
+  if(changed)
+  {
+    // the decoder changed: drop every mipmap so nothing decoded by the
+    // other backend survives (a stale buffer behind fresh flags renders
+    // black on the OpenCL path)
+    dt_mipmap_cache_remove(imgid);
+  }
+}
+
 static void _pop_undo_execute(const dt_imgid_t imgid,
                               const gboolean before,
                               const gboolean after)
@@ -2279,6 +2314,15 @@ static dt_imgid_t _image_import_internal(const dt_filmid_t film_id,
   // and we set the type of image flag (from extension for now)
   gchar *extension = g_strrstr(imgfname, ".");
   flags |= dt_imageio_get_type_from_extension(extension);
+  // the global CIRAW switch only seeds new imports; the per-image bit
+  // decides the decoder from here on (toggled in darkroom, kept in flags)
+  if((flags & DT_IMAGE_RAW) && dt_conf_get_bool("plugins/imageio/ciraw"))
+  {
+    flags |= DT_IMAGE_CIRAW;
+    flags &= ~DT_IMAGE_RAW;
+    flags |= DT_IMAGE_LDR;
+  }
+
   // set the bits in flags that indicate if any of the extra files (.txt, .wav) are present
   char *extra_file = dt_image_get_audio_path_from_path(normalized_filename);
   if(extra_file)

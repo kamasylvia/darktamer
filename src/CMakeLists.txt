@@ -1387,9 +1387,9 @@ add_library(lib_darktable_imageio_rawspeed STATIC imageio/imageio_rawspeed.cc)
 target_link_libraries(lib_darktable_imageio_rawspeed PRIVATE rawspeed)
 target_link_libraries(lib_darktable PRIVATE lib_darktable_imageio_rawspeed)
 
-# CIRAW decode backend: macOS only (CIRAFilter). Opt-in at runtime through
-# the `plugins/imageio/ciraw` conf key; compiled in unconditionally on
-# Apple so the key has something to switch on.
+# CIRAW decode backend: macOS only (CIRAFilter). Per-image opt-in via the
+# DT_IMAGE_CIRAW flag (toggled in the demosaic module); the conf key only
+# seeds the bit for new imports. Compiled in unconditionally on Apple.
 if(APPLE AND CMAKE_OBJC_COMPILER)
   add_library(lib_darktable_imageio_ciraw STATIC imageio/imageio_ciraw.m)
   target_link_libraries(lib_darktable_imageio_ciraw PRIVATE

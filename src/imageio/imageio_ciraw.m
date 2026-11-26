@@ -22,11 +22,12 @@
 // which no traditional pipeline in this tree can match, and it decodes the
 // Sony A7R5 (contrary to an earlier note in this repository).
 //
-// It is OPT-IN (conf `plugins/imageio/ciraw`, default off) for two reasons:
-// it is Apple-only, and it hands back an already-demosaiced RGB image, so
-// the pipeline takes a different route (filters = 0, no demosaic module).
+// It is OPT-IN per image (DT_IMAGE_CIRAW) for two reasons: it is
+// Apple-only, and it hands back an already-demosaiced RGB image, so the
+// pipeline takes a different route (filters = 0, no demosaic module).
 // Whether that route looks better than rawspeed's on a given file is a
-// judgement the user makes per camera, not something to enable globally.
+// judgement the user makes per image, in the demosaic module; the conf
+// key `plugins/imageio/ciraw` only seeds the bit for new imports.
 //
 // Interface mirrors dt_imageio_open_rawspeed(): same arguments, same
 // return codes, same fields filled on img. Anything less and the modules
@@ -46,18 +47,12 @@
 #include "common/darktable.h"
 #include "common/image.h"
 #include "common/mipmap_cache.h"
-#include "control/conf.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_ciraw.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-gboolean dt_imageio_ciraw_enabled(void)
-{
-  return dt_conf_get_bool("plugins/imageio/ciraw");
-}
 
 // The pipeline expects a scene-linear float buffer with 4 channels when
 // filters == 0 (see the other RGB loaders: filters = 0u means "already
@@ -67,8 +62,9 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
                                           const char *filename,
                                           dt_mipmap_buffer_t *buf)
 {
-  if(!dt_imageio_ciraw_enabled()) { return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
   if(!img || !filename) return DT_IMAGEIO_LOAD_FAILED;
+  // per-image opt-in; anything without the bit falls through to rawspeed
+  if(!(img->flags & DT_IMAGE_CIRAW)) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
 
   @autoreleasepool
   {
@@ -140,7 +136,12 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
 
     // already demosaiced: the demosaic module skips itself when filters is 0
     img->buf_dsc.filters = 0u;
+    // ... and the buffer is RGB, not raw: leaving the stale IOP_CS_RAW
+    // from the image cache makes the pipe request a RAW->RGB conversion
+    // whose OpenCL path silently yields zeros (black image)
+    img->buf_dsc.cst = IOP_CS_RGB;
     img->flags &= ~DT_IMAGE_RAW;
+    img->flags &= ~DT_IMAGE_S_RAW;
     img->flags |= DT_IMAGE_LDR;
 
     // CIRAW applies the camera matrix internally, so there is no Bayer CFA

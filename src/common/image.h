@@ -106,6 +106,9 @@ typedef enum
   DT_IMAGE_AI_DENOISED = 1 << 21,
   // set when Lr import has been applied to this image.
   DT_IMAGE_FOREIGN_XMP_APPLIED = 1 << 22,
+  // decoded through Apple CIRAW instead of rawspeed; the global
+  // plugins/imageio/ciraw key only seeds this bit for new imports
+  DT_IMAGE_CIRAW = 1 << 23,
 } dt_image_flags_t;
 
 typedef enum dt_image_colorspace_t
@@ -425,6 +428,10 @@ gboolean dt_image_is_mono_sraw(const dt_image_t *img);
 gboolean dt_image_is_hdr(const dt_image_t *img);
 /** set the monochrome flags if monochrome is TRUE and clear it otherwise */
 void dt_image_set_monochrome_flag(const dt_imgid_t imgid, const gboolean monochrome);
+/** set the per-image CIRAW decoder bit, normalizing RAW/LDR to match, and
+ * drop the image's mipmaps so the next load re-decodes. darkroom callers
+ * must follow with dt_dev_reload_image() to refresh image_storage. */
+void dt_image_set_ciraw(const dt_imgid_t imgid, const gboolean use_ciraw);
 /** returns TRUE if this image was taken using a monochrome camera either by vendor or debayered */
 gboolean dt_image_is_monochrome(const dt_image_t *img);
 /** returns TRUE is image has a raw bayer sensor with RGB data */

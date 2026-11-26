@@ -24,15 +24,12 @@ G_BEGIN_DECLS
 #include "common/image.h"
 #include "common/mipmap_cache.h"
 
-/** CIRAW decode backend (macOS, opt-in).
+/** CIRAW decode backend (macOS, per-image opt-in).
 
     Decodes through CIRAFilter and hands the pipeline an already
-    demosaiced, scene-linear RGB image (filters = 0). Gated by the conf
-    key `plugins/imageio/ciraw`, default off: it is Apple-only and its
-    output route skips the demosaic module, so whether it looks better
-    than rawspeed is a per-camera judgement. */
-
-gboolean dt_imageio_ciraw_enabled(void);
+    demosaiced, scene-linear RGB image (filters = 0, cst = RGB). Runs
+    when the image carries DT_IMAGE_CIRAW; the conf key
+    `plugins/imageio/ciraw` only seeds that bit for new imports. */
 
 dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img, const char *filename,
                                           dt_mipmap_buffer_t *buf);

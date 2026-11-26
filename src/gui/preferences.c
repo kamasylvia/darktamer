@@ -758,8 +758,8 @@ static void init_tab_apple(GtkWidget *stack)
   line++;
 
   GtkWidget *hint = gtk_label_new(
-    _("optional decode backend; a change takes effect when the image is\n"
-      "reopened; not all cameras are supported"));
+    _("default decoder for newly imported raw files; switch per image\n"
+      "in the demosaic module; not all cameras are supported"));
   gtk_label_set_xalign(GTK_LABEL(hint), .0);
   gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
   gtk_style_context_add_class(gtk_widget_get_style_context(hint), "dim-label");
@@ -771,7 +771,7 @@ static void init_tab_apple(GtkWidget *stack)
 
   static const char *backends[] = {
     N_("CoreImage RAW decoding: Neural Engine demosaic and denoise through CIRAW,"
-       " controlled by plugins/imageio/ciraw above"),
+       " default for new imports via plugins/imageio/ciraw above; the demosaic module switches it per image"),
     N_("Vision analysis: face contours, body pose joints and the subject mask"
        " (always on; used by reshape, skinsmooth and skinmask)"),
     N_("neural network models, including the face parsing behind the skin mask:"

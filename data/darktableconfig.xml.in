@@ -2930,8 +2930,8 @@
     <name>plugins/imageio/ciraw</name>
     <type>bool</type>
     <default>false</default>
-    <shortdescription>use Apple CoreImage RAW decoding (CIRAW)</shortdescription>
-    <longdescription>decode raw files through Apple's CoreImage RAW pipeline instead of rawspeed. its Neural Engine demosaic and denoise run in one pass and it covers cameras rawspeed may miss (the Sony A7R5 among them), but it is macOS-only and hands the pipeline an already-demosaiced image, so the demosaic module is skipped for those files. off by default: compare on your own files before enabling.</longdescription>
+    <shortdescription>use Apple CoreImage RAW decoding (CIRAW) for newly imported raw files</shortdescription>
+    <longdescription>default decoder for newly imported raw files: decode through Apple's CoreImage RAW pipeline instead of rawspeed. its Neural Engine demosaic and denoise run in one pass and it covers cameras rawspeed may miss (the Sony A7R5 among them), but it is macOS-only and hands the pipeline an already-demosaiced image, so the demosaic module is skipped for those files. off by default; existing images keep their decoder, and the demosaic module switches it per image.</longdescription>
   </dtconfig>
   <dtconfig>
     <name>plugins/imageio/storage/gallery/file_directory</name>

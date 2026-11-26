@@ -190,6 +190,10 @@ typedef struct dt_iop_demosaic_gui_data_t
   GtkWidget *cs_iter;
   GtkWidget *cs_center;
   GtkWidget *cs_enabled;
+  GtkWidget *demosaic_stack;
+#ifdef HAVE_CIRAW
+  GtkWidget *ciraw_toggle;
+#endif
   dt_gui_collapsible_section_t capture;
   gboolean cs_mask;
   gboolean dual_mask;
@@ -1839,6 +1843,40 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
   piece->data = NULL;
 }
 
+#ifdef HAVE_CIRAW
+void gui_update(dt_iop_module_t *self);
+
+static void _ciraw_toggle_callback(GtkWidget *widget, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+  const gboolean use_ciraw = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
+  const dt_imgid_t imgid = self->dev->image_storage.id;
+  if(!dt_is_valid_imgid(imgid)) return;
+  if(use_ciraw == ((self->dev->image_storage.flags & DT_IMAGE_CIRAW) != 0)) return;
+  // same sequence as the monochrome_bayer toggle in gui_changed below:
+  // flags first, then reload so image_storage and the pipes follow
+  dt_image_set_ciraw(imgid, use_ciraw);
+  dt_dev_reload_image(self->dev, imgid);
+  self->default_enabled = dt_image_is_raw(&self->dev->image_storage)
+                       || dt_image_is_mono_sraw(&self->dev->image_storage);
+  gui_update(self);
+}
+
+static void _ciraw_sync(dt_iop_module_t *self)
+{
+  dt_iop_demosaic_gui_data_t *g = self->gui_data;
+  if(!g || !g->ciraw_toggle) return;
+  const dt_image_t *img = &self->dev->image_storage;
+  g_signal_handlers_block_by_func(g->ciraw_toggle, _ciraw_toggle_callback, self);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->ciraw_toggle),
+                               (img->flags & DT_IMAGE_CIRAW) != 0);
+  // raw files only: CIRAW decodes raw, never LDR
+  gtk_widget_set_visible(g->ciraw_toggle,
+                         (img->flags & (DT_IMAGE_RAW | DT_IMAGE_S_RAW | DT_IMAGE_CIRAW)) != 0);
+  g_signal_handlers_unblock_by_func(g->ciraw_toggle, _ciraw_toggle_callback, self);
+}
+#endif
+
 void reload_defaults(dt_iop_module_t *self)
 {
   dt_iop_demosaic_params_t *d = self->default_params;
@@ -1858,10 +1896,12 @@ void reload_defaults(dt_iop_module_t *self)
   self->hide_enable_button = TRUE;
 
   self->default_enabled = dt_image_is_raw(img) || dt_image_is_mono_sraw(img);
-  if(self->widget)
-    gtk_stack_set_visible_child_name(GTK_STACK(self->widget), self->default_enabled ? "raw" : "non_raw");
-
   dt_iop_demosaic_gui_data_t *g = self->gui_data;
+  if(g && g->demosaic_stack)
+    gtk_stack_set_visible_child_name(GTK_STACK(g->demosaic_stack), self->default_enabled ? "raw" : "non_raw");
+#ifdef HAVE_CIRAW
+  if(g) _ciraw_sync(self);
+#endif
   if(g)
   {
     dt_iop_gui_enter_critical_section(self);
@@ -1989,8 +2029,11 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 void gui_update(dt_iop_module_t *self)
 {
   gui_changed(self, NULL, NULL);
-  gtk_stack_set_visible_child_name(GTK_STACK(self->widget), self->default_enabled ? "raw" : "non_raw");
   dt_iop_demosaic_gui_data_t *g = self->gui_data;
+  gtk_stack_set_visible_child_name(GTK_STACK(g->demosaic_stack), self->default_enabled ? "raw" : "non_raw");
+#ifdef HAVE_CIRAW
+  _ciraw_sync(self);
+#endif
   g->new_radius = 0.0f;
   g->new_thrs = 0.0f;
 }
@@ -2136,6 +2179,10 @@ void gui_focus(dt_iop_module_t *self, const gboolean in)
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_demosaic_gui_data_t *g = IOP_GUI_ALLOC(demosaic);
+  g->demosaic_stack = NULL;
+#ifdef HAVE_CIRAW
+  g->ciraw_toggle = NULL;
+#endif
 
   GtkWidget *box_raw = self->widget = dt_gui_vbox();
 
@@ -2222,14 +2269,28 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->cs_center, _("adjust to the sharp image center"));
 
   // start building top level widget
-  self->widget = gtk_stack_new();
-  gtk_stack_set_homogeneous(GTK_STACK(self->widget), FALSE);
+  GtkWidget *stack = gtk_stack_new();
+  gtk_stack_set_homogeneous(GTK_STACK(stack), FALSE);
 
   GtkWidget *label_non_raw = dt_ui_label_new(_("not applicable"));
   gtk_widget_set_tooltip_text(label_non_raw, _("demosaicing is only used for color raw images"));
 
-  gtk_stack_add_named(GTK_STACK(self->widget), label_non_raw, "non_raw");
-  gtk_stack_add_named(GTK_STACK(self->widget), box_raw, "raw");
+  gtk_stack_add_named(GTK_STACK(stack), label_non_raw, "non_raw");
+  gtk_stack_add_named(GTK_STACK(stack), box_raw, "raw");
+  g->demosaic_stack = stack;
+#ifdef HAVE_CIRAW
+  // per-image decoder switch: above the stack so it stays reachable
+  // whether the raw or the non-raw page is showing
+  g->ciraw_toggle = gtk_check_button_new_with_label(_("use Apple CIRAW decoding"));
+  gtk_widget_set_tooltip_text(g->ciraw_toggle, _("decode this raw through Apple's CoreImage pipeline instead of rawspeed\napplies immediately; the demosaic module is skipped for CIRAW images"));
+  g_signal_connect(G_OBJECT(g->ciraw_toggle), "toggled", G_CALLBACK(_ciraw_toggle_callback), self);
+  GtkWidget *top = dt_gui_vbox();
+  dt_gui_box_add(top, g->ciraw_toggle);
+  dt_gui_box_add(top, stack);
+  self->widget = top;
+#else
+  self->widget = stack;
+#endif
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _ui_pipe_done);
   g->new_radius = 0.0f;
   g->new_thrs = 0.0f;

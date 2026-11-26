@@ -120,6 +120,7 @@ typedef struct dt_iop_skinsmooth_data_t
   // repair gate must hold even with protect at 0 (no excl raster then)
   float *domain;
   float *domain_ref;   // strict ring twin, same dims (NULL together)
+  float *crep;         // compact repair protection, same dims (NULL together)
   int32_t domain_w, domain_h;
   int32_t domain_imgid;
   // face diagonal in full-frame pixels at the pipe scale, cached per image
@@ -220,23 +221,19 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   // the guided blur. This module reaches much further than `rad`:
   //   - wide chroma box: rad*3
   //   - blemish repair ring: up to med_r*6 (30 px at the default radius)
-  //   - pigment spot: ref_rad*3 = det_rad*12 (144 px at 12 px detection)
-  // With overlap = wdh (~20) the spot pass read past the tile buffer and
-  // the result showed seams at tile boundaries, worst in preview where
+  //   - repair background: masked box mean up to +-200 px, then the
+  //     coherence windows up to +-80 and the weight blur up to +-27, a
+  //     chained 307 px of validity shrink. the declared 288 below does
+  //     not cover the last 19 px of that chain; it holds anyway because
+  //     every repair decision in the strip is saturated (band interiors,
+  //     full ramps -- the tile harness in math-skinsmooth pins the seam
+  //     below 1e-3 with both sliders firing on the seam fixtures).
+  // With overlap = wdh (~20) the repair passes read past the tile buffer
+  // and the result showed seams at tile boundaries, worst in preview where
   // tiles are smallest -- that is the "tearing while zooming" report.
-  // The constant below mirrors the spot pass's own scale.
-  // the spot detector is called with det_scale 24 (math-skinsmooth
-  // lib.rs, detect_repair_blobs call sites): its reference ring sits at
-  // det_rad * 4 and the cross-scale trend test reaches three of those
-  // out, so the true reach is 24 * 4 * 3 = 288 px. Under-declaring it
-  // left the outermost ring inside the clamped border and tile seams
-  // appeared at ~3/1000 -- measured with the tile harness in
-  // math-skinsmooth (lib.rs, tile_seams_within_the_declared_overlap).
-  // the face-scaled size window (<= 192 px), the masked ring and the
-  // weight blur (<= 16 px) all read far inside this reach
   const int gscale_t = MAX(1, (int)ceilf(roi_in->scale / piece->iscale));
   const int det_rad = MAX(2, (int)roundf(24.0f * (float)gscale_t));
-  const int spot_reach = MAX(8, det_rad * 4) * 3;   // ref_rad * 3
+  const int spot_reach = MAX(8, det_rad * 4) * 3;   // 288 at unit scale
   const int blemish_reach = MAX(24, (1 + (2 * rad) / 3) * 6);
   const int wdh = MAX(MAX(rad * 3, spot_reach), blemish_reach);
 
@@ -579,6 +576,7 @@ void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
                                 const float *boost,
                                 const float *domain, int domain_w, int domain_h,
                                 const float *domain_ref,
+                                const float *crep, int crep_w, int crep_h,
                                 float gscale, float edge_eps, float texture, float spot,
                                 float face_diag, int roi_x, int roi_y, int full_w, int full_h);
 #endif
@@ -674,7 +672,7 @@ void process(dt_iop_module_t *self,
   }
   // repair domain: fetched whenever either repair slider is live,
   // independent of the protect switch above
-  float *domain = NULL, *domain_ref = NULL;
+  float *domain = NULL, *domain_ref = NULL, *crep = NULL;
   int32_t dw = 0, dh = 0;
   if(d->blemish > 0.0f || d->spot > 0.0f)
   {
@@ -682,16 +680,18 @@ void process(dt_iop_module_t *self,
     {
       free(d->domain);
       free(d->domain_ref);
-      d->domain = d->domain_ref = NULL;
+      free(d->crep);
+      d->domain = d->domain_ref = d->crep = NULL;
       d->domain_w = d->domain_h = 0;
       // unsupported/error -> NULL domains, remembered for this image
-      int32_t rw = 0, rh = 0;
+      int32_t rw = 0, rh = 0, cw = 0, ch = 0;
       dt_vision_get_repair_domain(imgid, &d->domain, &d->domain_w, &d->domain_h,
-                                  &d->domain_ref, &rw, &rh);
+                                  &d->domain_ref, &rw, &rh, &d->crep, &cw, &ch);
       d->domain_imgid = imgid;
     }
     domain = d->domain;
     domain_ref = d->domain_ref;
+    crep = d->crep;
     dw = d->domain_w;
     dh = d->domain_h;
   }
@@ -701,7 +701,7 @@ void process(dt_iop_module_t *self,
   dt_math_skinsmooth_process(in, out, iw, ih, ox, oy, width, height,
                              d->radius * gscale, d->strength, d->detail,
                              d->blemish, d->skingate, d->protect, excl, ew, eh,
-                             d->boost, domain, dw, dh, domain_ref,
+                             d->boost, domain, dw, dh, domain_ref, crep, dw, dh,
                              gscale, d->edge_eps, d->texture, d->spot,
                              d->fdiag, roi_in->x, roi_in->y,
                              piece->pipe->processed_width, piece->pipe->processed_height);
@@ -1117,6 +1117,7 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
   free(d->boost);
   free(d->domain);
   free(d->domain_ref);
+  free(d->crep);
   free(piece->data);
   piece->data = NULL;
 }

@@ -835,6 +835,27 @@ static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mas
     }
   }
 }
+// D17 resident raster dump: DT_DUMP_MASKS=<dir> writes the protection,
+// boost and repair-domain rasters as PGM for diagnosis. kept permanently:
+// every repair round reuses it. best-effort: a failed write never fails
+// the pipe
+static void _dump_pgm(const char *dir, const int32_t imgid, const char *tag,
+                      const float *raster, const int w, const int h)
+{
+  if(!dir || !raster || w < 1 || h < 1) return;
+  char fn[PATH_MAX];
+  snprintf(fn, sizeof(fn), "%s/vision_%d_%s.pgm", dir, imgid, tag);
+  FILE *f = g_fopen(fn, "wb");
+  if(!f) return;
+  fprintf(f, "P5\n%d %d\n255\n", w, h);
+  for(int k = 0; k < w * h; k++)
+  {
+    const float v = CLAMP(raster[k], 0.0f, 1.0f);
+    fputc((int)(v * 255.0f + 0.5f), f);
+  }
+  fclose(f);
+}
+
 
 int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
                                  float **boost, int32_t *bw, int32_t *bh)
@@ -1241,6 +1262,29 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   }
   dt_vision_result_free(r);
 
+  // D17: resident raster export for repair diagnosis (see _dump_pgm)
+  {
+    const char *dumpdir = g_getenv("DT_DUMP_MASKS");
+    if(dumpdir && *dumpdir)
+    {
+      g_mkdir_with_parents(dumpdir, 0755);
+      _dump_pgm(dumpdir, imgid, "excl", m, emw, emh);
+      _dump_pgm(dumpdir, imgid, "boost", boostm, emw, emh);
+      float *dm = NULL, *rf = NULL, *cd = NULL;
+      int32_t dw = 0, dh = 0, rw = 0, rh = 0, cw = 0, ch = 0;
+      if(dt_vision_get_repair_domain(imgid, &dm, &dw, &dh, &rf, &rw, &rh, &cd, &cw, &ch)
+         == DT_VISION_OK)
+      {
+        if(dm) _dump_pgm(dumpdir, imgid, "domain", dm, dw, dh);
+        if(rf) _dump_pgm(dumpdir, imgid, "rdomain", rf, rw, rh);
+        if(cd) _dump_pgm(dumpdir, imgid, "compact", cd, cw, ch);
+        free(dm);
+        free(rf);
+        free(cd);
+      }
+    }
+  }
+
   *mask = m;
   *mw = emw;
   *mh = emh;
@@ -1248,7 +1292,8 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
 }
 
 int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
-                                float **refmask, int32_t *refmw, int32_t *refmh)
+                                float **refmask, int32_t *refmw, int32_t *refmh,
+                                float **compact, int32_t *cw, int32_t *ch)
 {
   *mask = NULL;
   *mw = 0;
@@ -1256,6 +1301,9 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
   *refmask = NULL;
   *refmw = 0;
   *refmh = 0;
+  *compact = NULL;
+  *cw = 0;
+  *ch = 0;
   dt_vision_result_t *r = NULL;
   if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json)
   {
@@ -1317,16 +1365,19 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
   float *prot = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *sk = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *er = (float *)calloc((size_t)emw * emh, sizeof(float));
-  if(!e || !prot || !sk || !er)
+  float *cd = (float *)calloc((size_t)emw * emh, sizeof(float));
+  if(!e || !prot || !sk || !er || !cd)
   {
     free(e);
     free(prot);
     free(sk);
     free(er);
+    free(cd);
     g_object_unref(parser);
     dt_vision_result_free(r);
     return DT_VISION_ERROR;
   }
+  float fdiag_em = 0.0f;
   static const gchar *feat_regions[] = { "leftEye",    "rightEye",  "leftEyebrow",
                                          "rightEyebrow", "outerLips", "innerLips" };
   JsonArray *faces = json_object_get_array_member(json_node_get_object(root), "faces");
@@ -1361,6 +1412,7 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
       const float diag = sqrtf((fx1 - fx0) * emw * (fx1 - fx0) * emw
                                + (fy1 - fy0) * emh * (fy1 - fy0) * emh);
       if(!(diag > 0.0f)) continue;
+      fdiag_em = MAX(fdiag_em, diag);
       const float rx = (fx1 - fx0) * emw * 0.5f + 0.15f * diag;
       const float ry = (fy1 - fy0) * emh * 0.5f + 0.15f * diag;
       const int bx0 = MAX(0, (int)floorf(cx - rx)), bx1 = MIN(emw - 1, (int)ceilf(cx + rx));
@@ -1376,15 +1428,17 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
           if(v > *dst) *dst = v;
         }
       // feature discs in CONVERTED frame coords (the naive 47 px shift
-      // plants the right-eye halo on the mole): contour discs plus the
-      // eye halo, same sizes as the exclusion raster, BiSeNet-independent
-      // backstop for shadowed lids BiSeNet calls skin
+      // plants the right-eye halo on the mole): tight contour discs only,
+      // same sizes as the exclusion raster, BiSeNet-independent backstop
+      // for shadowed lids BiSeNet calls skin. deliberately WITHOUT the
+      // exclusion raster's eye halo: the halo vetoed a real cheek mole
+      // 309 px from the eye centroid on the calibration portrait
       for(guint ri = 0; ri < G_N_ELEMENTS(feat_regions); ri++)
       {
         JsonArray *pts = json_object_get_array_member(regs, feat_regions[ri]);
         const guint pn = pts ? json_array_get_length(pts) : 0;
         if(!pn) continue;
-        float dx0 = 1e9f, dy0 = 1e9f, dx1 = -1e9f, dy1 = -1e9f, dsx = 0.0f, dsy = 0.0f;
+        float dx0 = 1e9f, dy0 = 1e9f, dx1 = -1e9f, dy1 = -1e9f;
         for(guint i = 0; i < pn; i++)
         {
           JsonArray *p = json_array_get_array_element(pts, i);
@@ -1393,9 +1447,7 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
           const float py = aoy + asy * (float)json_array_get_double_element(p, 1);
           dx0 = MIN(dx0, px); dx1 = MAX(dx1, px);
           dy0 = MIN(dy0, py); dy1 = MAX(dy1, py);
-          dsx += px; dsy += py;
         }
-        const float ccx = dsx / pn * emw, ccy = dsy / pn * emh;
         const float bdg = sqrtf((dx1 - dx0) * emw * (dx1 - dx0) * emw
                                 + (dy1 - dy0) * emh * (dy1 - dy0) * emh);
         const float r0 = MAX(3.0f, 0.55f * bdg);
@@ -1417,24 +1469,51 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
                         (float)(py + (qy - py) * t) * emh, r0);
           }
         }
-        const gboolean is_eye = strcmp(feat_regions[ri], "leftEye") == 0
-                                || strcmp(feat_regions[ri], "rightEye") == 0;
-        if(is_eye && bdg > 0.0f)
-        {
-          const float halo = MAX(MAX(1.45f * bdg, 0.30f * diag), 0.012f * (float)emw);
-          _splat_disc(prot, emw, emh, ccx, ccy, halo);
-          _splat_disc(prot, emw, emh, ccx, ccy - 0.55f * (dy1 - dy0) * emh, 0.85f * halo);
-        }
       }
     }
   }
   g_object_unref(parser);
+  // landmark margin for repair protection. The discs hug the contours and
+  // makeup does not: an eyeliner tail or a lash tip lies just outside the
+  // eye outline, reads as a dark compact deviation, and was repaired as a
+  // lesion (measured: speckles along the lash line with spot at 100).
+  // Widen the discs by 1.5% of the face diagonal, about 20 px on a 61 MP
+  // portrait. The discs only: the semantic hair layer is carved in below
+  // and stays unwidened, so a lesion next to the hairline stays reachable.
+  {
+    const int mk = fdiag_em > 0.0f ? MAX(1, (int)lroundf(0.015f * fdiag_em)) : 0;
+    if(mk > 0)
+    {
+      float *tmpd = (float *)g_try_malloc((size_t)emw * emh * sizeof(float));
+      if(tmpd)
+      {
+        for(int y = 0; y < emh; y++)
+          for(int x = 0; x < emw; x++)
+          {
+            const int a = MAX(0, x - mk), b = MIN(emw - 1, x + mk);
+            float v = 0.0f;
+            for(int xx = a; xx <= b; xx++) v = MAX(v, prot[(size_t)y * emw + xx]);
+            tmpd[(size_t)y * emw + x] = v;
+          }
+        for(int x = 0; x < emw; x++)
+          for(int y = 0; y < emh; y++)
+          {
+            const int a = MAX(0, y - mk), b = MIN(emh - 1, y + mk);
+            float v = 0.0f;
+            for(int yy = a; yy <= b; yy++) v = MAX(v, tmpd[(size_t)yy * emw + x]);
+            prot[(size_t)y * emw + x] = v;
+          }
+        g_free(tmpd);
+      }
+    }
+  }
   for(size_t k = 0; k < (size_t)emw * emh; k++)
     e[k] *= CLAMP(1.0f - prot[k], 0.0f, 1.0f);
   // strict ring twin (no dilation): the gate may be generous, the
   // reference must be pure skin -- dilated hair in the ring would drag
   // the mole's own target dark
   memcpy(er, e, (size_t)emw * emh * sizeof(float));
+  memcpy(cd, prot, (size_t)emw * emh * sizeof(float));
   // prot reused below as the dilation temp (dead from here on)
   if(r->skin_mask && r->skin_w > 1 && r->skin_h > 1)
   {
@@ -1459,6 +1538,68 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
         const float s = a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
         sk[(size_t)y * emw + x] = CLAMP(1.0f - s, 0.0f, 1.0f);
       }
+    // compact repair protection (D20a): the tight landmark discs (already
+    // in cd) plus the semantic non-skin MINUS small enclosed holes. a
+    // pigment lesion BiSeNet calls non-skin is a small non-skin island
+    // fully inside the oval, while hair/eyes/lips are big masses or
+    // touch the raster border -- so components with at most (0.06 face)^2
+    // cells that sit fully inside the carved oval keep the bare discs
+    // (D20b mechanism guarding the semantic layer). without the parser
+    // cd stays the bare discs
+    if(fdiag_em > 0.0f)
+    {
+      const size_t npx = (size_t)emw * emh;
+      const int cap = (int)CLAMP(0.06f * fdiag_em * 0.06f * fdiag_em, 9.0f, 256.0f);
+      int *seen = (int *)calloc(npx, sizeof(int));
+      int *rec = (int *)malloc(npx * sizeof(int));
+      if(seen && rec)
+      {
+        int gen = 1;
+        for(size_t s = 0; s < npx; s++)
+        {
+          if(seen[s] || !(sk[s] < 0.5f)) continue;
+          int recn = 0;
+          rec[recn++] = (int)s;
+          seen[s] = gen;
+          int open = 0, inside = 1;
+          int x0 = emw, x1 = 0, y0 = emh, y1 = 0;
+          for(int i = 0; i < recn; i++)
+          {
+            const int k = rec[i];
+            const int x = k % emw, y = k / emw;
+            if(x < x0) x0 = x;
+            if(x > x1) x1 = x;
+            if(y < y0) y0 = y;
+            if(y > y1) y1 = y;
+            if(x == 0 || y == 0 || x == emw - 1 || y == emh - 1) open = 1;
+            if(!(e[k] > 0.5f)) inside = 0;
+            if(x > 0 && !seen[k - 1] && sk[k - 1] < 0.5f) { seen[k - 1] = gen; rec[recn++] = k - 1; }
+            if(x < emw - 1 && !seen[k + 1] && sk[k + 1] < 0.5f) { seen[k + 1] = gen; rec[recn++] = k + 1; }
+            if(y > 0 && !seen[k - emw] && sk[k - emw] < 0.5f) { seen[k - emw] = gen; rec[recn++] = k - emw; }
+            if(y < emh - 1 && !seen[k + emw] && sk[k + emw] < 0.5f) { seen[k + emw] = gen; rec[recn++] = k + emw; }
+          }
+          // a lesion is a blob: it fills most of its bounding box and is
+          // not elongated. an eyeliner tail or a lash tip that the parser
+          // detaches from the eye passes the size test and is surrounded
+          // by skin like a lesion is, and was repaired as one -- measured:
+          // speckles along the lash line with spot at 100
+          const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+          const float fill = (float)recn / (float)(bw * bh);
+          const float aspect = (float)MAX(bw, bh) / (float)MAX(1, MIN(bw, bh));
+          if(!(recn <= cap && !open && inside && fill >= 0.40f && aspect <= 3.0f))
+            for(int i = 0; i < recn; i++)
+            {
+              const int k = rec[i];
+              const float v = 1.0f - sk[k];
+              if(v > cd[k]) cd[k] = v;
+            }
+          gen++;
+        }
+      }
+      free(seen);
+      free(rec);
+    }
+
     // dilate the legal zone by 12 cells (~150 px): BiSeNet oversegments
     // the ear into the adjacent cheek (covering the mole) and the
     // thumb<->frame crop centering carries its own few-cell slop; the
@@ -1519,5 +1660,8 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
   *refmask = er;
   *refmw = emw;
   *refmh = emh;
+  *compact = cd;
+  *cw = emw;
+  *ch = emh;
   return DT_VISION_OK;
 }

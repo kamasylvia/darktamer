@@ -96,6 +96,18 @@ static void _vision_cache_paths(const char *key, char *json_path, char *mask_pat
   snprintf(skin_path, size, "%s/%s.skin", dir, key);
 }
 
+// unique temp sibling for cache persists: the darkroom runs its full,
+// preview and preview2 pipes on concurrent worker threads, and a bare
+// pid collides between them. interleaved writes corrupt the json, and
+// the cache-hit path never re-validates, so one corrupt file fails
+// vision for that image permanently (until a manual purge)
+static gchar *_vision_tmp_path(const char *final_path)
+{
+  static gint seq = 0;
+  return g_strdup_printf("%s.tmp.%d.u%u", final_path, (int)getpid(),
+                         (guint)g_atomic_int_add(&seq, 1));
+}
+
 // Persist the skin map the BiSeNet pass produced.
 //
 // Until now the parser ran inside dt_vision_get_exclusion_mask(), after
@@ -122,7 +134,7 @@ static void _vision_write_skin(const char *skin_path, const float *skin,
     const float v = CLAMP(skin[k], 0.0f, 1.0f);
     q[k] = (uint8_t)(v * 255.0f + 0.5f);
   }
-  gchar *tmps = g_strdup_printf("%s.tmp.%d", skin_path, (int)getpid());
+  gchar *tmps = _vision_tmp_path(skin_path);
   FILE *f = g_fopen(tmps, "wb");
   if(f)
   {
@@ -394,7 +406,7 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
 
   // persist (the dir already exists: _vision_cache_paths created it)
   {
-    gchar *tmpj = g_strdup_printf("%s.tmp.%d", json_path, (int)getpid());
+    gchar *tmpj = _vision_tmp_path(json_path);
     FILE *f = g_fopen(tmpj, "wb");
     if(f)
     {
@@ -405,7 +417,7 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
     g_free(tmpj);
     if(smask && smw > 0 && smh > 0)
     {
-      gchar *tmpm = g_strdup_printf("%s.tmp.%d", mask_path, (int)getpid());
+      gchar *tmpm = _vision_tmp_path(mask_path);
       FILE *fm = g_fopen(tmpm, "wb");
       if(fm)
       {
@@ -422,7 +434,7 @@ int dt_vision_analyze(int32_t imgid, dt_vision_result_t **out)
     }
     if(skinmask)
     {
-      gchar *tmps = g_strdup_printf("%s.tmp.%d", skin_path, (int)getpid());
+      gchar *tmps = _vision_tmp_path(skin_path);
       FILE *fs = g_fopen(tmps, "wb");
       if(fs)
       {

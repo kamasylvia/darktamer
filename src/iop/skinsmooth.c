@@ -1038,6 +1038,15 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   }
 
 
+  // full-frame geometry for the exclusion/boost sampling: the masks cover
+  // the whole frame while the kernel runs one tile, same convention as
+  // the Rust core (tile-relative sampling stretched the mask into every
+  // tile and protection landed in the wrong place per tile)
+  const int mask_roi_x = roi_in->x;
+  const int mask_roi_y = roi_in->y;
+  const int mask_full_w = piece->pipe->processed_width;
+  const int mask_full_h = piece->pipe->processed_height;
+
   // mix: hi = in - low computed in the kernel; the blurred band lives in
   // dev_high after the v pass; blemish detection and the mix are fused in
   // that one pass (the repair window is small, R=4). the kernel covers
@@ -1049,7 +1058,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     CLARG(strength), CLARG(t), CLARG(w),
     CLARG(blemish), CLARG(skingate), CLARG(protect),
     CLARG(gscale), CLARG(ew), CLARG(eh), CLARG(R), CLARG(edge_eps), CLARG(texture),
-    CLARG(gm_ref));
+    CLARG(gm_ref), CLARG(mask_roi_x), CLARG(mask_roi_y), CLARG(mask_full_w), CLARG(mask_full_h));
   if(err != CL_SUCCESS) goto error;
 
 error:

@@ -201,7 +201,7 @@ static inline float skin_factor(const float r, const float g, const float b)
 }
 
 // bilinear sample of the exclusion mask (global float buffer, 1 = protect,
-// bottom-left normalized mapping exactly like the CPU/Rust sampler)
+// full-frame normalized mapping exactly like the CPU/Rust sampler)
 static inline float excl_sample(global const float *excl, const int emw, const int emh,
                                 const float nx, const float ny)
 {
@@ -258,7 +258,9 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
                            const float protect, const float gscale,
                            const int emw, const int emh, const int R,
                            const float edge_eps, const float texture,
-                           const float gm_ref)
+                           const float gm_ref,
+                           const int roi_x, const int roi_y,
+                           const int full_w, const int full_h)
 {
   // the global ids cover the roi_out rectangle; the source pixel lives
   // at (x+ox, y+oy) inside the input roi (tiling overlap included)
@@ -297,15 +299,15 @@ kernel void skinsmooth_mix(read_only image2d_t in, read_only image2d_t meaniy,
 
   const float mag = fmax(fabs(hi.x), fmax(fabs(hi.y), fabs(hi.z)));
   float hmask = 1.0f;
-  const float exclv = excl ? excl_sample(excl, emw, emh, ((float)sx + 0.5f) / iw,
-                                         ((float)sy + 0.5f) / ih)
+  const float exclv = excl ? excl_sample(excl, emw, emh, ((float)(roi_x + sx) + 0.5f) / full_w,
+                                         ((float)(roi_y + sy) + 0.5f) / full_h)
                            : 0.0f;
   // boost bands (under-eye / nasolabial, Ali's inverted mask2): the
   // attenuation runs STRONGER there -- infraorbital texture is what
   // users call "tired eyes" and the detail threshold keeps it otherwise
   const float boostv = (boostbuf && emw > 1 && emh > 1) ? excl_sample(boostbuf, emw, emh,
-                                              ((float)sx + 0.5f) / iw,
-                                              ((float)sy + 0.5f) / ih)
+                                              ((float)(roi_x + sx) + 0.5f) / full_w,
+                                              ((float)(roi_y + sy) + 0.5f) / full_h)
                                 : 0.0f;
 
 

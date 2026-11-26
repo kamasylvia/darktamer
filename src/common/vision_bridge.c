@@ -1093,17 +1093,21 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
 
   if(have_face)
   {
-    // strand ring: the band around the oval (hairline stubble, jaw
-    // flyaways) stays protected, but skin elsewhere on the person is a
-    // legal domain -- face-domain-only smoothing contradicts user
-    // testing ("skin everywhere on the person is fair game") and,
-    // combined with the bangs band, left a sliver as the only smoothable
-    // area on fringed portraits
+    // The smoothing domain is the FACE, not the person. An earlier round
+    // opened it to "skin everywhere on the person" on the strength of one
+    // report ("skin everywhere on the person is fair game"); later user
+    // testing pointed at the hand's palm lines being smoothed and asked
+    // for them to be left alone. Two constraints now agree: the palm has
+    // no face in it, and retouching a portrait acts on the face. So the
+    // area outside the face oval is protected, with the strand ring
+    // (hairline stubble, jaw flyaways) protected a little harder on top.
     const size_t npx = (size_t)emw * emh;
     for(size_t k = 0; k < npx; k++)
     {
       const float ring = face[k] - face_core[k];
-      if(ring > m[k]) m[k] = ring;
+      const float outside = 1.0f - CLAMPF(face[k], 0.0f, 1.0f);
+      const float prot = MAX(ring, outside);
+      if(prot > m[k]) m[k] = prot;
     }
   }
   if(r->subject_mask && r->subject_w > 1 && r->subject_h > 1)
@@ -1489,9 +1493,12 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
   // makeup does not: an eyeliner tail or a lash tip lies just outside the
   // eye outline, reads as a dark compact deviation, and was repaired as a
   // lesion (measured: speckles along the lash line with spot at 100).
-  // Widen the discs by 1.5% of the face diagonal, about 20 px on a 61 MP
-  // portrait. The discs only: the semantic hair layer is carved in below
-  // and stays unwidened, so a lesion next to the hairline stays reachable.
+  // Widen the REPAIR protection (cd) by 1.5% of the face diagonal, about
+  // 20 px on a 61 MP portrait. It must not touch `prot`, the smoothing
+  // protection: widening that by the same amount reached over the nose
+  // from both eyes and left the nose bridge unsmoothed (measured: the
+  // nose is what user testing pointed at). `prot` keeps its contour-hugging
+  // discs, `cd` gets the margin because a lesion is repaired, not smoothed.
   {
     const int mk = fdiag_em > 0.0f ? MAX(1, (int)lroundf(0.015f * fdiag_em)) : 0;
     if(mk > 0)
@@ -1504,7 +1511,7 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
           {
             const int a = MAX(0, x - mk), b = MIN(emw - 1, x + mk);
             float v = 0.0f;
-            for(int xx = a; xx <= b; xx++) v = MAX(v, prot[(size_t)y * emw + xx]);
+            for(int xx = a; xx <= b; xx++) v = MAX(v, cd[(size_t)y * emw + xx]);
             tmpd[(size_t)y * emw + x] = v;
           }
         for(int x = 0; x < emw; x++)
@@ -1513,7 +1520,7 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
             const int a = MAX(0, y - mk), b = MIN(emh - 1, y + mk);
             float v = 0.0f;
             for(int yy = a; yy <= b; yy++) v = MAX(v, tmpd[(size_t)yy * emw + x]);
-            prot[(size_t)y * emw + x] = v;
+            cd[(size_t)y * emw + x] = v;
           }
         g_free(tmpd);
       }

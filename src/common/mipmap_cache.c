@@ -1297,7 +1297,7 @@ void dt_mipmap_cache_remove_at_size(const dt_imgid_t imgid,
 {
   dt_mipmap_cache_t *cache = darktable.mipmap_cache;
   assert(cache);
-  if(!cache || mip > DT_MIPMAP_LDR_MAX || mip < DT_MIPMAP_0) return;
+  if(!cache || mip >= DT_MIPMAP_NONE || mip < DT_MIPMAP_0) return;
   // get rid of all ldr thumbnails:
   const uint32_t key = _get_key(imgid, mip);
   dt_cache_entry_t *entry = dt_cache_testget(&_get_cache(cache, mip)->cache, key, 'w');
@@ -1321,7 +1321,14 @@ void dt_mipmap_cache_remove_at_size(const dt_imgid_t imgid,
 
 void dt_mipmap_cache_remove(const dt_imgid_t imgid)
 {
-  for(dt_mipmap_size_t k = DT_MIPMAP_0; k <= DT_MIPMAP_LDR_MAX; k++)
+  // every size, not just the 8-bit thumbnails. DT_MIPMAP_F and
+  // DT_MIPMAP_FULL hold the float data the pixelpipe renders from, and a
+  // caller that changes how an image decodes (dt_image_set_ciraw) has to
+  // have those dropped too: leaving the full-resolution float buffer in
+  // place made an image decoded by one backend come back through the
+  // other's flag path and render black, and no amount of discarding
+  // history could clear it because the stale buffer is not in the history.
+  for(dt_mipmap_size_t k = DT_MIPMAP_0; k < DT_MIPMAP_NONE; k++)
   {
     dt_mipmap_cache_remove_at_size(imgid, k);
   }

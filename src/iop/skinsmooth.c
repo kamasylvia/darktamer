@@ -115,6 +115,17 @@ typedef struct dt_iop_skinsmooth_data_t
   float *boost;
   int32_t boost_w, boost_h;
   int32_t excl_imgid;
+  // repair domain for the blemish/spot sliders (Vision bridge), same
+  // cache discipline as the mask above but fetched independently: the
+  // repair gate must hold even with protect at 0 (no excl raster then)
+  float *domain;
+  float *domain_ref;   // strict ring twin, same dims (NULL together)
+  int32_t domain_w, domain_h;
+  int32_t domain_imgid;
+  // face diagonal in full-frame pixels at the pipe scale, cached per image
+  // alongside the mask (drives the repair size bands in the Rust core)
+  float fdiag;
+  int32_t fdiag_imgid;
 } dt_iop_skinsmooth_data_t;
 
 typedef struct dt_iop_skinsmooth_global_data_t
@@ -221,7 +232,8 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   // left the outermost ring inside the clamped border and tile seams
   // appeared at ~3/1000 -- measured with the tile harness in
   // math-skinsmooth (lib.rs, tile_seams_within_the_declared_overlap).
-  // The suite's own +/-24 px size window is far inside this.
+  // the face-scaled size window (<= 192 px), the masked ring and the
+  // weight blur (<= 16 px) all read far inside this reach
   const int gscale_t = MAX(1, (int)ceilf(roi_in->scale / piece->iscale));
   const int det_rad = MAX(2, (int)roundf(24.0f * (float)gscale_t));
   const int spot_reach = MAX(8, det_rad * 4) * 3;   // ref_rad * 3
@@ -565,8 +577,41 @@ void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
                                 float blemish, float skingate, float protect,
                                 const float *excl, int excl_w, int excl_h,
                                 const float *boost,
-                                float gscale, float edge_eps, float texture, float spot);
+                                const float *domain, int domain_w, int domain_h,
+                                const float *domain_ref,
+                                float gscale, float edge_eps, float texture, float spot,
+                                float face_diag, int roi_x, int roi_y, int full_w, int full_h);
 #endif
+
+// face diagonal in full-frame pixels at the pipe scale: the repair size
+// bands in the Rust core are fractions of this. falls back to the image
+// long side when Vision found no face (or is unavailable), so both
+// sliders still partition sizes on faceless images
+static float _face_diag_px(dt_dev_pixelpipe_iop_t *piece, const int32_t imgid)
+{
+  float diag = 0.0f;
+  float *pts = NULL;
+  int32_t n = 0;
+  float cx = 0.0f, cy = 0.0f;
+  if(dt_vision_get_face_contour(imgid, &pts, &n, &cx, &cy) == DT_VISION_OK && pts && n >= 3)
+  {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for(int32_t i = 0; i < n; i++)
+    {
+      x0 = MIN(x0, pts[2 * i]);
+      x1 = MAX(x1, pts[2 * i]);
+      y0 = MIN(y0, pts[2 * i + 1]);
+      y1 = MAX(y1, pts[2 * i + 1]);
+    }
+    const float pw = (float)MAX(1, piece->pipe->processed_width);
+    const float ph = (float)MAX(1, piece->pipe->processed_height);
+    diag = sqrtf((x1 - x0) * pw * (x1 - x0) * pw + (y1 - y0) * ph * (y1 - y0) * ph);
+  }
+  g_free(pts);
+  if(!(diag > 0.0f))
+    diag = (float)MAX(piece->pipe->processed_width, piece->pipe->processed_height);
+  return MAX(diag, 1.0f);
+}
 
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
@@ -598,9 +643,15 @@ void process(dt_iop_module_t *self,
   // face-feature protection: fetch once per image per pipe node
   float *excl = NULL;
   int32_t ew = 0, eh = 0;
+  const int32_t imgid = piece->pipe->image.id;
+  // face scale for the repair size bands, cached per image next to the mask
+  if(d->fdiag_imgid != imgid)
+  {
+    d->fdiag = _face_diag_px(piece, imgid);
+    d->fdiag_imgid = imgid;
+  }
   if(d->protect > 0.0f)
   {
-    const int32_t imgid = piece->pipe->image.id;
     if(d->excl_imgid != imgid)
     {
       free(d->excl);
@@ -621,13 +672,39 @@ void process(dt_iop_module_t *self,
       eh = d->excl_h;
     }
   }
+  // repair domain: fetched whenever either repair slider is live,
+  // independent of the protect switch above
+  float *domain = NULL, *domain_ref = NULL;
+  int32_t dw = 0, dh = 0;
+  if(d->blemish > 0.0f || d->spot > 0.0f)
+  {
+    if(d->domain_imgid != imgid)
+    {
+      free(d->domain);
+      free(d->domain_ref);
+      d->domain = d->domain_ref = NULL;
+      d->domain_w = d->domain_h = 0;
+      // unsupported/error -> NULL domains, remembered for this image
+      int32_t rw = 0, rh = 0;
+      dt_vision_get_repair_domain(imgid, &d->domain, &d->domain_w, &d->domain_h,
+                                  &d->domain_ref, &rw, &rh);
+      d->domain_imgid = imgid;
+    }
+    domain = d->domain;
+    domain_ref = d->domain_ref;
+    dw = d->domain_w;
+    dh = d->domain_h;
+  }
 
 #ifdef HAVE_MATH_CORE
   // Rust math core (GUI scale params 0..100 are normalized inside)
   dt_math_skinsmooth_process(in, out, iw, ih, ox, oy, width, height,
                              d->radius * gscale, d->strength, d->detail,
                              d->blemish, d->skingate, d->protect, excl, ew, eh,
-                             d->boost, gscale, d->edge_eps, d->texture, d->spot);
+                             d->boost, domain, dw, dh, domain_ref,
+                             gscale, d->edge_eps, d->texture, d->spot,
+                             d->fdiag, roi_in->x, roi_in->y,
+                             piece->pipe->processed_width, piece->pipe->processed_height);
 #else
   const size_t npixels = (size_t)iw * ih;
 
@@ -1018,16 +1095,13 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->spot = p->spot;
 
 #ifdef HAVE_OPENCL
-  // the pigment-spot pass is CPU-only for now. rather than let the CL leg
-  // silently skip it (the slider would do nothing with OpenCL on, which is
-  // exactly the kind of quiet mismatch #18 is about), opt this module out
-  // of the GPU pipe whenever the slider is engaged: the pixelpipe then
-  // runs the whole module on the CPU and the result matches the export.
-  // spot is CPU-only until the pigment pass has a CL implementation.
-  // Smoothing stays on the GPU: the user's requirement is that no speed
-  // is sacrificed, so the CL leg must be made correct rather than
-  // bypassed (#24 tracks the remaining 2.4x gap).
-  if(p->spot > 0.0f) piece->process_cl_ready = FALSE;
+  // the CL leg is retired: its mix kernel reimplements the smoothing with
+  // a different algorithm than the Rust core (amplitude repair vs the
+  // cross-scale detector, per-tile gm_ref median vs the windowed gate),
+  // so tiled and untiled renders disagree with each other and with the
+  // CPU leg by up to 65 levels. it stays compiled but never runs until
+  // #24 reinstates it behind the tiled == untiled == CPU equivalence bar
+  piece->process_cl_ready = FALSE;
 #endif
 }
 
@@ -1041,6 +1115,8 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
   dt_iop_skinsmooth_data_t *d = piece->data;
   free(d->excl);
   free(d->boost);
+  free(d->domain);
+  free(d->domain_ref);
   free(piece->data);
   piece->data = NULL;
 }

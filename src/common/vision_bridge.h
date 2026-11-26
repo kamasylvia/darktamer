@@ -102,5 +102,23 @@ int dt_vision_get_subject_mask(int32_t imgid, float **mask, int32_t *mw, int32_t
 // and *mask is NULL.
 int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
                                  float **boost, int32_t *bw, int32_t *bh);
+// rasterize the repair domain for skinsmooth's blemish/spot sliders at
+// DT_VISION_EXCL_WIDTH resolution: 1 = semantic skin (repair allowed),
+// 0 = hair, cloth, background, eyes, lips, brows, glasses. the face
+// oval (faceContour bbox as an ellipse, radii grown by 0.15 face
+// diagonals, cosine rim) minus the BiSeNet non-skin classes (sampled
+// with the thumbnail<->frame crop fix -- see the .c) and the
+// eye/lip/brow discs -- so inside the ROI the domain is the parser's
+// legal classes, outside it (or without the parser) the bare oval
+// (plus discs). two rasters: `mask` (gate: legal zone dilated 3 cells
+// so BiSeNet's oversegmented ear doesn't swallow adjacent moles) and
+// `refmask` (ring reference: strict, undilated -- hair must never
+// enter the repair target). same coords/convention as the exclusion
+// mask above, caller frees both with free(). no face -> OK with
+// all-zero masks (repair disabled, deliberately). Vision unavailable
+// -> DT_VISION_UNSUPPORTED and both NULL (callers fall back).
+int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
+                                float **refmask, int32_t *refmw, int32_t *refmh);
+
 
 void dt_vision_result_free(dt_vision_result_t *r);

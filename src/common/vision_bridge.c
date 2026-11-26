@@ -1220,7 +1220,6 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   if(bw) *bw = emw;
   if(bh) *bh = emh;
   g_object_unref(parser);
-  dt_vision_result_free(r);
 
   {
     const int vx = (int)(0.60f * emw), vy = (int)(0.67f * emh);
@@ -1240,9 +1239,285 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
                             + (int)(0.28f * (r->skin_w - 1))]);
     }
   }
+  dt_vision_result_free(r);
 
   *mask = m;
   *mw = emw;
   *mh = emh;
+  return DT_VISION_OK;
+}
+
+int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
+                                float **refmask, int32_t *refmw, int32_t *refmh)
+{
+  *mask = NULL;
+  *mw = 0;
+  *mh = 0;
+  *refmask = NULL;
+  *refmw = 0;
+  *refmh = 0;
+  dt_vision_result_t *r = NULL;
+  if(dt_vision_analyze(imgid, &r) != DT_VISION_OK || !r || !r->json)
+  {
+    dt_vision_result_free(r);
+    return DT_VISION_UNSUPPORTED;
+  }
+  JsonParser *parser = json_parser_new();
+  GError *err = NULL;
+  if(!json_parser_load_from_data(parser, r->json, -1, &err))
+  {
+    g_clear_error(&err);
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  JsonNode *root = json_parser_get_root(parser);
+  const int jw = json_object_get_int_member(json_node_get_object(root), "width");
+  const int jh = json_object_get_int_member(json_node_get_object(root), "height");
+  const int emw = DT_VISION_EXCL_WIDTH;
+  const int emh = jw > 0 ? MAX(8, (int)((int64_t)emw * jh / jw)) : 288;
+  // thumb<->frame mapping: the analyzer runs on the embedded thumbnail,
+  // whose aspect can differ from the raw (measured: 16:9 thumb vs 3:2
+  // raw -- the camera's crop mode). then the thumbnail is a CENTERED
+  // crop and thumb-normalized coords need an affine fix before use in
+  // frame space; matched aspects collapse to identity. the exclusion
+  // raster ignores this (pre-existing, out of scope: smoothing must
+  // stay bit-identical), so the domain maps independently instead of
+  // carving with the exclusion raster
+  float asx = 1.0f, aox = 0.0f, asy = 1.0f, aoy = 0.0f;
+  {
+    dt_image_t *imgc = dt_image_cache_get(imgid, 'r');
+    int fw = 0, fh = 0;
+    if(imgc)
+    {
+      const dt_image_orientation_t ori = imgc->orientation;
+      fw = (ori & ORIENTATION_SWAP_XY) ? imgc->height : imgc->width;
+      fh = (ori & ORIENTATION_SWAP_XY) ? imgc->width : imgc->height;
+      dt_image_cache_read_release(imgc);
+    }
+    if(fw > 0 && fh > 0 && jw > 0 && jh > 0)
+    {
+      const float ta = (float)jw / jh, fa = (float)fw / fh;
+      if(fabsf(ta - fa) > 0.01f * fa)
+      {
+        if(ta < fa)
+        {
+          asx = ta / fa;
+          aox = (1.0f - asx) * 0.5f;
+        }
+        else
+        {
+          asy = fa / ta;
+          aoy = (1.0f - asy) * 0.5f;
+        }
+      }
+    }
+  }
+  float *e = (float *)calloc((size_t)emw * emh, sizeof(float));
+  float *prot = (float *)calloc((size_t)emw * emh, sizeof(float));
+  float *sk = (float *)calloc((size_t)emw * emh, sizeof(float));
+  float *er = (float *)calloc((size_t)emw * emh, sizeof(float));
+  if(!e || !prot || !sk || !er)
+  {
+    free(e);
+    free(prot);
+    free(sk);
+    free(er);
+    g_object_unref(parser);
+    dt_vision_result_free(r);
+    return DT_VISION_ERROR;
+  }
+  static const gchar *feat_regions[] = { "leftEye",    "rightEye",  "leftEyebrow",
+                                         "rightEyebrow", "outerLips", "innerLips" };
+  JsonArray *faces = json_object_get_array_member(json_node_get_object(root), "faces");
+  if(faces)
+  {
+    const guint nf = json_array_get_length(faces);
+    for(guint f = 0; f < nf; f++)
+    {
+      JsonObject *faceo = json_array_get_object_element(faces, f);
+      JsonObject *regs = faceo ? json_object_get_object_member(faceo, "regions") : NULL;
+      JsonArray *contour = regs ? json_object_get_array_member(regs, "faceContour") : NULL;
+      if(!contour || json_array_get_length(contour) < 3) continue;
+      float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, ax = 0.0f, ay = 0.0f;
+      guint m = 0;
+      const guint n = json_array_get_length(contour);
+      for(guint i = 0; i < n; i++)
+      {
+        JsonArray *p = json_array_get_array_element(contour, i);
+        if(!p) continue;
+        const float px = json_array_get_double_element(p, 0);
+        const float py = json_array_get_double_element(p, 1);
+        x0 = MIN(x0, px); x1 = MAX(x1, px);
+        y0 = MIN(y0, py); y1 = MAX(y1, py);
+        ax += px; ay += py; m++;
+      }
+      if(!m) continue;
+      // bbox corners converted to frame space (the mapping is linear,
+      // so converting corners converts the box)
+      const float fx0 = aox + asx * x0, fx1 = aox + asx * x1;
+      const float fy0 = aoy + asy * y0, fy1 = aoy + asy * y1;
+      const float cx = (aox + asx * (ax / m)) * emw, cy = (aoy + asy * (ay / m)) * emh;
+      const float diag = sqrtf((fx1 - fx0) * emw * (fx1 - fx0) * emw
+                               + (fy1 - fy0) * emh * (fy1 - fy0) * emh);
+      if(!(diag > 0.0f)) continue;
+      const float rx = (fx1 - fx0) * emw * 0.5f + 0.15f * diag;
+      const float ry = (fy1 - fy0) * emh * 0.5f + 0.15f * diag;
+      const int bx0 = MAX(0, (int)floorf(cx - rx)), bx1 = MIN(emw - 1, (int)ceilf(cx + rx));
+      const int by0 = MAX(0, (int)floorf(cy - ry)), by1 = MIN(emh - 1, (int)ceilf(cy + ry));
+      for(int y = by0; y <= by1; y++)
+        for(int x = bx0; x <= bx1; x++)
+        {
+          const float dx = (x + 0.5f - cx) / rx, dy = (y + 0.5f - cy) / ry;
+          const float rr = sqrtf(dx * dx + dy * dy);
+          const float v = rr <= 0.92f ? 1.0f : rr >= 1.0f ? 0.0f
+                            : 0.5f * (1.0f + cosf((float)M_PI * (rr - 0.92f) / 0.08f));
+          float *dst = &e[(size_t)y * emw + x];
+          if(v > *dst) *dst = v;
+        }
+      // feature discs in CONVERTED frame coords (the naive 47 px shift
+      // plants the right-eye halo on the mole): contour discs plus the
+      // eye halo, same sizes as the exclusion raster, BiSeNet-independent
+      // backstop for shadowed lids BiSeNet calls skin
+      for(guint ri = 0; ri < G_N_ELEMENTS(feat_regions); ri++)
+      {
+        JsonArray *pts = json_object_get_array_member(regs, feat_regions[ri]);
+        const guint pn = pts ? json_array_get_length(pts) : 0;
+        if(!pn) continue;
+        float dx0 = 1e9f, dy0 = 1e9f, dx1 = -1e9f, dy1 = -1e9f, dsx = 0.0f, dsy = 0.0f;
+        for(guint i = 0; i < pn; i++)
+        {
+          JsonArray *p = json_array_get_array_element(pts, i);
+          if(!p) continue;
+          const float px = aox + asx * (float)json_array_get_double_element(p, 0);
+          const float py = aoy + asy * (float)json_array_get_double_element(p, 1);
+          dx0 = MIN(dx0, px); dx1 = MAX(dx1, px);
+          dy0 = MIN(dy0, py); dy1 = MAX(dy1, py);
+          dsx += px; dsy += py;
+        }
+        const float ccx = dsx / pn * emw, ccy = dsy / pn * emh;
+        const float bdg = sqrtf((dx1 - dx0) * emw * (dx1 - dx0) * emw
+                                + (dy1 - dy0) * emh * (dy1 - dy0) * emh);
+        const float r0 = MAX(3.0f, 0.55f * bdg);
+        for(guint i = 0; i <= pn; i++)
+        {
+          JsonArray *p = json_array_get_array_element(pts, i % pn);
+          JsonArray *q = json_array_get_array_element(pts, (i + 1) % pn);
+          if(!p || !q) break;
+          const double px = aox + asx * json_array_get_double_element(p, 0);
+          const double py = aoy + asy * json_array_get_double_element(p, 1);
+          const double qx = aox + asx * json_array_get_double_element(q, 0);
+          const double qy = aoy + asy * json_array_get_double_element(q, 1);
+          const int steps = 1 + (int)sqrtf((float)((qx - px) * (qx - px) + (qy - py) * (qy - py)))
+                                / 0.004f;
+          for(int s = 0; s <= steps; s++)
+          {
+            const float t = (float)s / steps;
+            _splat_disc(prot, emw, emh, (float)(px + (qx - px) * t) * emw,
+                        (float)(py + (qy - py) * t) * emh, r0);
+          }
+        }
+        const gboolean is_eye = strcmp(feat_regions[ri], "leftEye") == 0
+                                || strcmp(feat_regions[ri], "rightEye") == 0;
+        if(is_eye && bdg > 0.0f)
+        {
+          const float halo = MAX(MAX(1.45f * bdg, 0.30f * diag), 0.012f * (float)emw);
+          _splat_disc(prot, emw, emh, ccx, ccy, halo);
+          _splat_disc(prot, emw, emh, ccx, ccy - 0.55f * (dy1 - dy0) * emh, 0.85f * halo);
+        }
+      }
+    }
+  }
+  g_object_unref(parser);
+  for(size_t k = 0; k < (size_t)emw * emh; k++)
+    e[k] *= CLAMP(1.0f - prot[k], 0.0f, 1.0f);
+  // strict ring twin (no dilation): the gate may be generous, the
+  // reference must be pure skin -- dilated hair in the ring would drag
+  // the mole's own target dark
+  memcpy(er, e, (size_t)emw * emh * sizeof(float));
+  // prot reused below as the dilation temp (dead from here on)
+  if(r->skin_mask && r->skin_w > 1 && r->skin_h > 1)
+  {
+    // semantic carve with the corrected mapping (frame-normalized cell
+    // -> thumb-normalized sample). file zeros outside the parser ROI
+    // do the right thing automatically (factor 1: the oval decides)
+    const int sw = r->skin_w, sh = r->skin_h;
+    for(int y = 0; y < emh; y++)
+      for(int x = 0; x < emw; x++)
+      {
+        const float tnx = (((x + 0.5f) / emw) - aox) / asx;
+        const float tny = (((y + 0.5f) / emh) - aoy) / asy;
+        if(tnx < 0.0f || tnx > 1.0f || tny < 0.0f || tny > 1.0f) continue;
+        const float fx = tnx * (sw - 1), fy = tny * (sh - 1);
+        const int x0 = (int)fx, y0 = (int)fy;
+        const int x1 = MIN(sw - 1, x0 + 1), y1 = MIN(sh - 1, y0 + 1);
+        const float tx = fx - x0, ty = fy - y0;
+        const float a = r->skin_mask[(size_t)y0 * sw + x0];
+        const float b = r->skin_mask[(size_t)y0 * sw + x1];
+        const float c = r->skin_mask[(size_t)y1 * sw + x0];
+        const float d = r->skin_mask[(size_t)y1 * sw + x1];
+        const float s = a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
+        sk[(size_t)y * emw + x] = CLAMP(1.0f - s, 0.0f, 1.0f);
+      }
+    // dilate the legal zone by 12 cells (~150 px): BiSeNet oversegments
+    // the ear into the adjacent cheek (covering the mole) and the
+    // thumb<->frame crop centering carries its own few-cell slop; the
+    // ring twin stays strict and the pitch-black vetoes still catch
+    // genuinely missed strands downstream
+    for(int y = 0; y < emh; y++)
+      for(int x = 0; x < emw; x++)
+      {
+        float m = 0.0f;
+        for(int dy = -12; dy <= 12; dy++)
+        {
+          const int yy = y + dy;
+          if(yy < 0 || yy >= emh) continue;
+          for(int dx = -12; dx <= 12; dx++)
+          {
+            const int xx = x + dx;
+            if(xx < 0 || xx >= emw) continue;
+            const float v = sk[(size_t)yy * emw + xx];
+            if(v > m) m = v;
+          }
+        }
+        prot[(size_t)y * emw + x] = m;
+      }
+    for(size_t k = 0; k < (size_t)emw * emh; k++)
+      e[k] *= prot[k];
+    // erode the ring twin by 3 cells (~37 px): the reference must be
+    // pure skin, so boundary slop (mapping, bilinear, oversegmentation)
+    // cuts AGAINST inclusion here -- opposite of the gate. a mole
+    // without enough deep-skin around it skips repair (valid-ratio
+    // floor) instead of pulling toward a garbage target
+    for(int y = 0; y < emh; y++)
+      for(int x = 0; x < emw; x++)
+      {
+        float m = 1.0f;
+        for(int dy = -3; dy <= 3; dy++)
+        {
+          const int yy = y + dy;
+          if(yy < 0 || yy >= emh) continue;
+          for(int dx = -3; dx <= 3; dx++)
+          {
+            const int xx = x + dx;
+            if(xx < 0 || xx >= emw) continue;
+            const float v = sk[(size_t)yy * emw + xx];
+            if(v < m) m = v;
+          }
+        }
+        prot[(size_t)y * emw + x] = m;
+      }
+    for(size_t k = 0; k < (size_t)emw * emh; k++)
+      er[k] *= prot[k];
+  }
+  free(sk);
+  free(prot);
+  dt_vision_result_free(r);
+  *mask = e;
+  *mw = emw;
+  *mh = emh;
+  *refmask = er;
+  *refmw = emw;
+  *refmh = emh;
   return DT_VISION_OK;
 }

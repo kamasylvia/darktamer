@@ -1305,6 +1305,11 @@ if(TARGET math_core)
   # needs the cargo build to have finished first (plugins chain after
   # lib_darktable, so this one edge covers every consumer)
   add_dependencies(lib_darktable math_core)
+  # the archives enter the link as -force_load flag paths, which ninja
+  # does not track: without this a Rust-only edit rebuilds the .a but
+  # silently skips the relink, and the pipe keeps running stale math.
+  set_property(TARGET lib_darktable APPEND PROPERTY LINK_DEPENDS
+               ${MATHCORE_LIB} ${MATHCORE_FRAMING_LIB})
 endif()
 set_property(SOURCE "common/interpolation.c" APPEND PROPERTY
   COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)

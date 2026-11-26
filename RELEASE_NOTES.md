@@ -723,9 +723,17 @@ changes (where available).
 ## Bug Fixes
 
 - Fixed CIRAW RAW decoding turning images black in the darkroom, and
-  staying black after the setting was turned off. The decoder is now
-  chosen per image with a switch in the demosaic module; the Apple tab
-  in preferences only sets the default for newly imported files.
+  staying black after the setting was turned off even after discarding
+  history: switching the decoder did not drop the full-resolution float
+  mipmaps, so an image decoded by one backend came back through the
+  other's flags. The decoder is now chosen per image with a switch in
+  the demosaic module; the Apple tab in preferences only sets the
+  default for newly imported files.
+
+- Fixed skinsmooth smoothing the palm of a raised hand while leaving the
+  nose bridge alone. The smoothing domain is the face, not the whole
+  person, and the margin added for repair protection no longer reaches
+  into the smoothing mask.
 
 - Fixed skinsmooth showing torn, shifting patches in the darkroom while
   zooming, and a different result on export. The module now always runs

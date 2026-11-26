@@ -722,6 +722,11 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed CIRAW RAW decoding turning images black in the darkroom, and
+  staying black after the setting was turned off. The decoder is now
+  chosen per image with a switch in the demosaic module; the Apple tab
+  in preferences only sets the default for newly imported files.
+
 - Fixed skinsmooth showing torn, shifting patches in the darkroom while
   zooming, and a different result on export. The module now always runs
   on the CPU, so preview and export agree. Exports of large files take

@@ -411,6 +411,9 @@ typedef struct dt_develop_t
   } profile;
 
   GtkWidget *second_wnd, *second_wnd_button; // TODO (#18559): remove gtk stuff from here
+#ifdef HAVE_CIRAW
+  GtkWidget *ciraw_button; // image-level decoder switch in the view toolbox
+#endif
 
   // several views of the same image
   dt_dev_viewport_t full, preview2;

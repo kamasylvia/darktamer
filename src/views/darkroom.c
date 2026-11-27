@@ -2110,6 +2110,39 @@ static void _darkroom_ui_apply_style_popupmenu(GtkWidget *w,
     dt_control_log(_("no styles have been created yet"));
 }
 
+#ifdef HAVE_CIRAW
+// The decoder is an image-level choice, not a module parameter: switching
+// it changes the decoded pixels, their size, orientation and colour space,
+// which is a different kind of thing from anything a processing module
+// holds. It used to live in demosaic; that put a whole-pipeline reload
+// behind a module that is supposed to own one step of the pipeline, and
+// the orientation bug it caused came from exactly that confusion.
+static void _ciraw_toggle_clicked(GtkWidget *w, dt_develop_t *dev)
+{
+  DT_GUARD_GUI_UPDATE();
+  const gboolean on = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+  const dt_imgid_t imgid = dev->image_storage.id;
+  if(!dt_is_valid_imgid(imgid)) return;
+  if(on == ((dev->image_storage.flags & DT_IMAGE_CIRAW) != 0)) return;
+  dt_image_set_ciraw(imgid, on);
+  dt_dev_reload_image(dev, imgid);
+}
+
+// keep the button in step with the image on display, and hide it for files
+// CIRAW cannot decode
+static void _ciraw_sync_button(dt_develop_t *dev)
+{
+  if(!dev->ciraw_button) return;
+  const dt_image_t *img = &dev->image_storage;
+  g_signal_handlers_block_by_func(dev->ciraw_button, _ciraw_toggle_clicked, dev);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->ciraw_button),
+                               (img->flags & DT_IMAGE_CIRAW) != 0);
+  gtk_widget_set_visible(dev->ciraw_button,
+                         (img->flags & (DT_IMAGE_RAW | DT_IMAGE_S_RAW | DT_IMAGE_CIRAW)) != 0);
+  g_signal_handlers_unblock_by_func(dev->ciraw_button, _ciraw_toggle_clicked, dev);
+}
+#endif
+
 static void _second_window_quickbutton_clicked(GtkWidget *w,
                                                dt_develop_t *dev)
 {
@@ -3259,6 +3292,24 @@ void gui_init(dt_view_t *self)
   dt_view_manager_view_toolbox_add(darktable.view_manager,
                                    dev->second_wnd_button, DT_VIEW_DARKROOM);
 
+#ifdef HAVE_CIRAW
+  /* CIRAW decoder switch: an image-level choice shown next to the other
+     per-view controls, not a slot in the processing stack */
+  dev->ciraw_button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_eye, 0, NULL,
+      &(dtgtk_button_config_t){
+        .tooltip = _("decode this raw file through Apple's CoreImage pipeline "
+                     "instead of rawspeed; the image is re-decoded on the spot"),
+        .action = sa,
+        .action_label = N_("CIRAW decoding"),
+        .action_def = &dt_action_def_toggle,
+        .clicked_cb = G_CALLBACK(_ciraw_toggle_clicked),
+        .clicked_data = dev,
+      });
+  dt_gui_add_help_link(dev->ciraw_button, "darkroom/utility-modules");
+  dt_view_manager_view_toolbox_add(darktable.view_manager,
+                                   dev->ciraw_button, DT_VIEW_DARKROOM);
+#endif
+
   /* Register a toggle-pin action for the second window as a command so the
      shortcut works independently of the pin button widget.  The pin button
      is wired to this same action in _darkroom_ui_second_window_init() for
@@ -4021,6 +4072,10 @@ void enter(dt_view_t *self)
   // take a copy of the image struct for convenience.
 
   dt_dev_load_image(darktable.develop, dev->image_storage.id);
+
+#ifdef HAVE_CIRAW
+  _ciraw_sync_button(dev);
+#endif
 
   // seed the rowid tracker with the initial image's position so that, if the
   // active image stops matching the collection filter before the user

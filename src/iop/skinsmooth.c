@@ -71,7 +71,7 @@
 #include "iop/iop_api.h"
 #include "common/vision_bridge.h"
 
-DT_MODULE_INTROSPECTION(5, dt_iop_skinsmooth_params_t)
+DT_MODULE_INTROSPECTION(6, dt_iop_skinsmooth_params_t)
 
 #define MAX_RADIUS 100
 // median window radius for blemish repair (odd, in full-res px)
@@ -88,11 +88,17 @@ typedef struct dt_iop_skinsmooth_params_t
   float edge;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "edge preserve"
   float texture;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "texture restore"
   float spot;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "spot removal"
+  // Blemish repair skips what is far darker than the skin, because a mole or
+  // a tattoo is not a pimple (that test comes from lumen-raw's portrait
+  // panel). Some faces want the moles gone too, so it is a switch instead of
+  // a hard rule.
+  gboolean moles;        // $DEFAULT: FALSE $DESCRIPTION: "blemish repair also removes moles"
 } dt_iop_skinsmooth_params_t;
 
 typedef struct dt_iop_skinsmooth_gui_data_t
 {
   GtkWidget *radius, *strength, *detail, *blemish, *spot, *skingate, *protect, *edge, *texture;
+  GtkWidget *moles;
   GtkWidget *extra_expander;
   GtkWidget *extra_toggle;
 } dt_iop_skinsmooth_gui_data_t;
@@ -108,6 +114,7 @@ typedef struct dt_iop_skinsmooth_data_t
   float edge_eps;    // guided-filter edge threshold (log2 luminance var)
   float texture;     // 0..100 skin-texture restore fraction
   float spot;        // 0..100 low-frequency spot repair fraction
+  gboolean moles;    // let blemish repair claim lesions far darker than skin
   // lazily fetched face-feature exclusion mask (Vision bridge), cached
   // per pipe node for this image
   float *excl;
@@ -179,7 +186,18 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
   // silently assumes the struct still has the OLD version's layout, and
   // every new slider turns that into an over-read of the stored blob.
   // v1 = 4 floats, v2 = +skingate, v3 = +protect, v4 = +edge +texture,
-  // v5 = +spot
+  // v5 = +spot, v6 = +moles
+  if(old_version == 5)
+  {
+    // v5 is exactly v6 minus the trailing gboolean
+    dt_iop_skinsmooth_params_t *p = calloc(1, sizeof(dt_iop_skinsmooth_params_t));
+    memcpy(p, old_params, sizeof(dt_iop_skinsmooth_params_t) - sizeof(gboolean));
+    p->moles = FALSE;
+    *new_params = p;
+    *new_size = sizeof(dt_iop_skinsmooth_params_t);
+    *new_version = 6;
+    return 0;
+  }
   if(old_version >= 1 && old_version <= 4)
   {
     const float *o = (const float *)old_params;
@@ -201,9 +219,10 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
       p->texture = 0.0f;
     }
     p->spot = 0.0f;
+    p->moles = FALSE;
     *new_params = p;
     *new_size = sizeof(dt_iop_skinsmooth_params_t);
-    *new_version = 5;
+    *new_version = 6;
     return 0;
   }
   return 1;
@@ -578,7 +597,7 @@ void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
                                 const float *domain_ref,
                                 const float *crep, int crep_w, int crep_h,
                                 float gscale, float edge_eps, float texture, float spot,
-                                float face_diag, int roi_x, int roi_y, int full_w, int full_h);
+                                float face_diag, int roi_x, int roi_y, int full_w, int full_h, int moles);
 #endif
 
 // face diagonal in full-frame pixels at the pipe scale: the repair size
@@ -704,7 +723,8 @@ void process(dt_iop_module_t *self,
                              d->boost, domain, dw, dh, domain_ref, crep, dw, dh,
                              gscale, d->edge_eps, d->texture, d->spot,
                              d->fdiag, roi_in->x, roi_in->y,
-                             piece->pipe->processed_width, piece->pipe->processed_height);
+                             piece->pipe->processed_width, piece->pipe->processed_height,
+                             d->moles);
 #else
   const size_t npixels = (size_t)iw * ih;
 
@@ -1102,6 +1122,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->edge_eps = 1.0f * powf(0.08f, p->edge / 100.0f);
   d->texture = p->texture;
   d->spot = p->spot;
+  d->moles = p->moles;
 
 #ifdef HAVE_OPENCL
   // the CL leg is retired: its mix kernel reimplements the smoothing with
@@ -1168,6 +1189,13 @@ static void _advanced_toggle_changed(GtkDarktableToggleButton *widget, dt_iop_mo
                                (active ? CPF_DIRECTION_DOWN : CPF_DIRECTION_LEFT), NULL);
 }
 
+void gui_update(dt_iop_module_t *self)
+{
+  dt_iop_skinsmooth_gui_data_t *g = (dt_iop_skinsmooth_gui_data_t *)self->gui_data;
+  dt_iop_skinsmooth_params_t *p = (dt_iop_skinsmooth_params_t *)self->params;
+  if(g && g->moles) dt_bauhaus_combobox_set(g->moles, p->moles ? 1 : 0);
+}
+
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_skinsmooth_gui_data_t *g = IOP_GUI_ALLOC(skinsmooth);
@@ -1187,6 +1215,12 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_format(g->blemish, "%");
   gtk_widget_set_tooltip_text(g->blemish, _("detect isolated spots (pimples, marks) and fill them"
                                             " from the surrounding skin; 0 disables"));
+
+  // blemish repair skips what is far darker than skin by default, because a
+  // mole or a tattoo is not a pimple (the test comes from lumen-raw)
+  g->moles = dt_bauhaus_combobox_from_params(self, N_("moles"));
+  gtk_widget_set_tooltip_text(g->moles, _("also repair moles and other marks far darker than the "
+                                          "skin; off by default, since a mole is not a blemish"));
 
   g->spot = dt_bauhaus_slider_from_params(self, N_("spot"));
   dt_bauhaus_slider_set_format(g->spot, "%");

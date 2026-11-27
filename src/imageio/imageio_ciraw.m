@@ -79,17 +79,16 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     // chosen at render time, below, where the CIContext is told to work in
     // extended linear sRGB so the pipeline receives scene-linear data
     // without a second transfer curve applied.
-    // Orientation belongs to darktable. CIRAWFilter applies the file's EXIF
-    // orientation to outputImage by default, which hands back upright pixels
-    // while darktable also rotates by the same EXIF tag -- a portrait came
-    // out 90 degrees off against the rawspeed render. Forcing UP means "give
-    // me the pixels as the sensor recorded them", which is what rawspeed
-    // returns; darktable then applies the EXIF rotation once, as for every
-    // other loader. This has to happen BEFORE outputImage is read: the
-    // extent reflects the orientation at the time it is evaluated (an
-    // earlier attempt set it after the render and did nothing).
-    filter.orientation = kCGImagePropertyOrientationUp;
-
+    // Orientation: CIRAWFilter already applies the file's EXIF rotation to
+    // outputImage, so the pixels come back upright. Tell darktable that, so
+    // it does not rotate a second time.
+    //
+    // Leaving the filter at its default matters for more than geometry:
+    // forcing kCGImagePropertyOrientationUp before reading outputImage
+    // changed the decoded VALUES as well, crushing green and blue (G 135 ->
+    // 95, B 123 -> 76 on the same file against rawspeed). The extent and the
+    // data are produced by the same pipeline step, so this loader lets CIRAW
+    // do the rotation and only reports the result.
     CIImage *out = filter.outputImage;
     if(!out) { return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
 
@@ -133,6 +132,7 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
      colorSpace:lin];
     CGColorSpaceRelease(lin);
 
+    img->orientation = ORIENTATION_NONE;   // CIRAW already rotated the pixels
     dt_print(DT_DEBUG_IMAGEIO, "[ciraw] %s -> %zux%zu\n", filename, w, h);
 
     // A black result is a decoder failure, not a photograph. CIRAW
@@ -168,7 +168,12 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     img->buf_dsc.cst = IOP_CS_RGB;
     img->flags &= ~DT_IMAGE_RAW;
     img->flags &= ~DT_IMAGE_S_RAW;
-    img->flags |= DT_IMAGE_LDR;
+    // HDR, not LDR: the buffer is 32-bit float scene-linear (the render above
+    // targets extended linear sRGB). LDR makes colorin treat the data as
+    // display sRGB and apply a gamma it does not have, which measured as a
+    // strong orange-red cast on skin against rawspeed (centre R/G 2.28 vs
+    // 1.61). HDR routes colorin to its linear branch instead.
+    img->flags |= DT_IMAGE_HDR;
 
     // CIRAW applies the camera matrix internally: there is no Bayer CFA to
     // describe and no camera matrix to store, so mark the matrix invalid,
@@ -178,12 +183,10 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     // through CIRAW once kept 1.0 on the diagonal in library.db and stayed
     // black through every later open, whatever the decoder setting).
     dt_mark_colormatrix_invalid(&img->d65_color_matrix[0]);
-    // ... and say which space the pixels are actually in. The render above
-    // targets extended linear sRGB, so without this colorin falls through
-    // to the raw path, takes the camera matrix branch and transforms data
-    // that is already converted -- measured as a magenta/red cast against
-    // the rawspeed render of the same file.
-    img->colorspace = DT_IMAGE_COLORSPACE_SRGB;
+    // colorspace stays NONE: DT_IMAGE_COLORSPACE_* has no linear variant, and
+    // the SRGB value would select colorin's gamma branch. The HDR flag above
+    // is what picks the linear one (colorin.c: dt_image_is_hdr ->
+    // DT_COLORSPACE_LIN_REC709).
     return DT_IMAGEIO_OK;
   }
 }

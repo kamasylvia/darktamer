@@ -79,6 +79,17 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     // chosen at render time, below, where the CIContext is told to work in
     // extended linear sRGB so the pipeline receives scene-linear data
     // without a second transfer curve applied.
+    // Orientation belongs to darktable. CIRAWFilter applies the file's EXIF
+    // orientation to outputImage by default, which hands back upright pixels
+    // while darktable also rotates by the same EXIF tag -- a portrait came
+    // out 90 degrees off against the rawspeed render. Forcing UP means "give
+    // me the pixels as the sensor recorded them", which is what rawspeed
+    // returns; darktable then applies the EXIF rotation once, as for every
+    // other loader. This has to happen BEFORE outputImage is read: the
+    // extent reflects the orientation at the time it is evaluated (an
+    // earlier attempt set it after the render and did nothing).
+    filter.orientation = kCGImagePropertyOrientationUp;
+
     CIImage *out = filter.outputImage;
     if(!out) { return DT_IMAGEIO_UNSUPPORTED_FORMAT; }
 
@@ -122,16 +133,31 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
      colorSpace:lin];
     CGColorSpaceRelease(lin);
 
-    // Orientation: let CIRAW apply it and tell darktable the result is
-    // upright. The filter's outputImage extent already reflects the
-    // orientation it was given, so also setting img->orientation would
-    // flip the image a second time -- measured: the render came out
-    // landscape when the file is portrait.
-    {
-      id orient = filter.properties[(id)kCGImagePropertyOrientation];
-      if(orient) filter.orientation = (CGImagePropertyOrientation)[orient intValue];
-      img->orientation = ORIENTATION_NONE;
     dt_print(DT_DEBUG_IMAGEIO, "[ciraw] %s -> %zux%zu\n", filename, w, h);
+
+    // A black result is a decoder failure, not a photograph. CIRAW
+    // returns an empty image for some files, and writing that into the
+    // mipmap cache made the image permanently black: the cache is what
+    // the darkroom reads, so no amount of discarding history or
+    // unchecking the decoder brought it back (two cached thumbnails on
+    // the calibration machine measured mean 5.0 and 7.9 against 100+ for
+    // real frames). Refuse it here so the caller falls back to rawspeed.
+    {
+      const size_t np = w * h;
+      float mn = 1e9f, mx = -1e9f;
+      for(size_t i = 0; i < np; i++)
+      {
+        const float v = mipbuf[4 * i];
+        mn = MIN(mn, v);
+        mx = MAX(mx, v);
+      }
+      if(!(mx - mn > 1e-4f))
+      {
+        dt_print(DT_DEBUG_ALWAYS,
+                 "[ciraw] %s decoded to a flat frame (min %.6f max %.6f), "
+                 "falling back to rawspeed\n", filename, mn, mx);
+        return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+      }
     }
 
     // already demosaiced: the demosaic module skips itself when filters is 0
@@ -144,12 +170,20 @@ dt_imageio_retval_t dt_imageio_open_ciraw(dt_image_t *img,
     img->flags &= ~DT_IMAGE_S_RAW;
     img->flags |= DT_IMAGE_LDR;
 
-    // CIRAW applies the camera matrix internally, so there is no Bayer CFA
-    // to describe. Leave the colour matrix identity: colourin will use the
-    // embedded profile, exactly as it does for other RGB loaders.
-    for(int i = 0; i < 4; i++)
-      for(int j = 0; j < 4; j++)
-        img->d65_color_matrix[4 * i + j] = (i == j) ? 1.0f : 0.0f;
+    // CIRAW applies the camera matrix internally: there is no Bayer CFA to
+    // describe and no camera matrix to store, so mark the matrix invalid,
+    // as every loader without one does (image.c:2662). An identity matrix
+    // here is not "neutral", it is a matrix colorin applies as a real
+    // transform, and a file saved with one renders black (an image decoded
+    // through CIRAW once kept 1.0 on the diagonal in library.db and stayed
+    // black through every later open, whatever the decoder setting).
+    dt_mark_colormatrix_invalid(&img->d65_color_matrix[0]);
+    // ... and say which space the pixels are actually in. The render above
+    // targets extended linear sRGB, so without this colorin falls through
+    // to the raw path, takes the camera matrix branch and transforms data
+    // that is already converted -- measured as a magenta/red cast against
+    // the rawspeed render of the same file.
+    img->colorspace = DT_IMAGE_COLORSPACE_SRGB;
     return DT_IMAGEIO_OK;
   }
 }

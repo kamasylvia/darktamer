@@ -73,7 +73,6 @@
 DT_MODULE_INTROSPECTION(4, dt_iop_channelmixer_rgb_params_t)
 
 #define CHANNEL_SIZE 4
-#define INVERSE_SQRT_3 0.5773502691896258f
 #define COLOR_MIN -2.0
 #define COLOR_MAX 2.0
 #define ILLUM_X_MAX 360.0
@@ -2634,7 +2633,7 @@ error:
 
 void init_global(dt_iop_module_so_t *self)
 {
-  const int program = 32; // extended.cl in programs.conf
+  const int program = 32; // channelmixer.cl in programs.conf
   dt_iop_channelmixer_rgb_global_data_t *gd = malloc(sizeof(dt_iop_channelmixer_rgb_global_data_t));
 
   self->data = gd;
@@ -4893,6 +4892,9 @@ void gui_init(dt_iop_module_t *self)
 
   g->temperature = dt_bauhaus_slider_from_params(self, N_("temperature"));
   dt_bauhaus_slider_set_soft_range(g->temperature, 3000., 7000.);
+  // 1 mired per step: equal steps in kelvin look too large at low temperatures
+  // and too small at high ones
+  dt_bauhaus_slider_set_step_reciprocal(g->temperature, 1e-6f);
   dt_bauhaus_slider_set_digits(g->temperature, 0);
   dt_bauhaus_slider_set_format(g->temperature, " K");
   _paint_temperature_background(self);

@@ -38,7 +38,6 @@ typedef enum dt_adaptation_t
 } dt_adaptation_t;
 
 
-#define INVERSE_SQRT_3 0.5773502691896258f
 #define TRUE 1
 #define FALSE 0
 
@@ -59,8 +58,8 @@ static inline float4 gamut_mapping(const float4 input, const float compression, 
   const float Y = input.y;
 
   float4 output;
-  float4 xyY = {  sum > 0.0f ? input.x / sum : (float)0.34567,
-                  sum > 0.0f ? input.y / sum : (float)0.35850,
+  float4 xyY = {  sum > 0.0f ? fp32_div(input.x, sum) : (float)0.34567,
+                  sum > 0.0f ? fp32_div(input.y, sum) : (float)0.35850,
                   Y,
                   0.0f };
 
@@ -94,8 +93,9 @@ static inline float4 gamut_mapping(const float4 input, const float compression, 
   // Check sanity of x and y :
   // since Z = Y (1 - x - y) / y, if x + y >= 1, Z will be negative
   const float scale = xyY.x + xyY.y;
-  const int sanitize = (scale >= 1.f);
-  xyY.xy = (sanitize) ? xyY.xy / scale : xyY.xy;
+  const int sanitize = scale >= 1.f;
+  xyY.x = sanitize ? fp32_div(xyY.x, scale) : xyY.x;
+  xyY.y = sanitize ? fp32_div(xyY.y, scale) : xyY.y;
 
   // Convert back to XYZ
   output = dt_xyY_to_XYZ(xyY);
@@ -369,7 +369,7 @@ channelmixerrgb_CAT16(read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  float4 pix_in = read_imagef(in, sampleri, (int2)(x, y));
+  float4 pix_in = Areadpixel(in, x, y);
 
   float4 XYZ, LMS;
   float4 RGB = pix_in;
@@ -414,7 +414,7 @@ channelmixerrgb_CAT16(read_only image2d_t in, write_only image2d_t out,
     // Convert back to XYZ
     unswitch_convert_any_LMS_to_XYZ(kind);
 
-    /* FROM HERE WE ARE MANDATORILY IN XYZ */
+    /* FROM HERE WE ARE MANDATORILY IN XYZ */
 
     // Clip in XYZ
     if(clip) XYZ = fmax(XYZ, 0.0f);
@@ -450,7 +450,7 @@ channelmixerrgb_bradford_linear(read_only image2d_t in, write_only image2d_t out
 
   if(x >= width || y >= height) return;
 
-  float4 pix_in = read_imagef(in, sampleri, (int2)(x, y));
+  float4 pix_in = Areadpixel(in, x, y);
 
   float4 XYZ, LMS;
   float4 RGB = pix_in;
@@ -470,7 +470,7 @@ channelmixerrgb_bradford_linear(read_only image2d_t in, write_only image2d_t out
   // convert to LMS, XYZ or pipeline RGB
   unswitch_convert_XYZ_to_any_LMS(kind);
 
-  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
+  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
 
   // Clip in LMS
   if(clip) LMS = fmax(LMS, 0.0f);
@@ -495,7 +495,7 @@ channelmixerrgb_bradford_linear(read_only image2d_t in, write_only image2d_t out
     // Convert back to XYZ
     unswitch_convert_any_LMS_to_XYZ(kind);
 
-    /* FROM HERE WE ARE MANDATORILY IN XYZ */
+    /* FROM HERE WE ARE MANDATORILY IN XYZ */
 
     // Clip in XYZ
     if(clip) XYZ = fmax(XYZ, 0.0f);
@@ -530,7 +530,7 @@ channelmixerrgb_bradford_full(read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  float4 pix_in = read_imagef(in, sampleri, (int2)(x, y));
+  float4 pix_in = Areadpixel(in, x, y);
 
   float4 XYZ, LMS;
   float4 RGB = pix_in;
@@ -550,7 +550,7 @@ channelmixerrgb_bradford_full(read_only image2d_t in, write_only image2d_t out,
   // convert to LMS, XYZ or pipeline RGB
   unswitch_convert_XYZ_to_any_LMS(kind);
 
-  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
+  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
 
   // Clip in LMS
   if(clip) LMS = fmax(LMS, 0.0f);
@@ -575,7 +575,7 @@ channelmixerrgb_bradford_full(read_only image2d_t in, write_only image2d_t out,
     // Convert back to XYZ
     unswitch_convert_any_LMS_to_XYZ(kind);
 
-    /* FROM HERE WE ARE MANDATORILY IN XYZ */
+    /* FROM HERE WE ARE MANDATORILY IN XYZ */
 
     // Clip in XYZ
     if(clip) XYZ = fmax(XYZ, 0.0f);
@@ -611,7 +611,7 @@ channelmixerrgb_XYZ(read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  float4 pix_in = read_imagef(in, sampleri, (int2)(x, y));
+  float4 pix_in = Areadpixel(in, x, y);
 
   float4 XYZ, LMS;
   float4 RGB = pix_in;
@@ -631,7 +631,7 @@ channelmixerrgb_XYZ(read_only image2d_t in, write_only image2d_t out,
   // convert to LMS, XYZ or pipeline RGB
   unswitch_convert_XYZ_to_any_LMS(kind);
 
-  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
+  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
 
   // Clip in LMS
   if(clip) LMS = fmax(LMS, 0.0f);
@@ -656,7 +656,7 @@ channelmixerrgb_XYZ(read_only image2d_t in, write_only image2d_t out,
     // Convert back to XYZ
     unswitch_convert_any_LMS_to_XYZ(kind);
 
-    /* FROM HERE WE ARE MANDATORILY IN XYZ */
+    /* FROM HERE WE ARE MANDATORILY IN XYZ */
 
     // Clip in XYZ
     if(clip) XYZ = fmax(XYZ, 0.0f);
@@ -691,7 +691,7 @@ channelmixerrgb_RGB(read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  float4 pix_in = read_imagef(in, sampleri, (int2)(x, y));
+  float4 pix_in = Areadpixel(in, x, y);
 
   float4 XYZ, LMS;
   float4 RGB = pix_in;
@@ -711,7 +711,7 @@ channelmixerrgb_RGB(read_only image2d_t in, write_only image2d_t out,
   // convert to LMS, XYZ or pipeline RGB
   unswitch_convert_XYZ_to_any_LMS(kind);
 
-  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
+  /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user param */
 
   // Clip in LMS
   if(clip) LMS = fmax(LMS, 0.0f);
@@ -736,7 +736,7 @@ channelmixerrgb_RGB(read_only image2d_t in, write_only image2d_t out,
     // Convert back to XYZ
     unswitch_convert_any_LMS_to_XYZ(kind);
 
-    /* FROM HERE WE ARE MANDATORILY IN XYZ */
+    /* FROM HERE WE ARE MANDATORILY IN XYZ */
 
     // Clip in XYZ
     if(clip) XYZ = fmax(XYZ, 0.0f);

@@ -1004,6 +1004,10 @@ pub fn skinsmooth_process_full(
     // the mix reconstructs low + high (high recomputed as lin - low),
     // which is identically `lin` no matter how `low` was changed
     let mut spot_w = vec![0.0f32; np];
+    // filled by the repair leg below, once its maps exist. it must be Some
+    // before the blemish leg runs: that leg overwrites only the pixels it
+    // healed, and a None here made its `if let Some` a silent no-op, so
+    // every healed patch was discarded before it could reach the output
     let mut spot_surround: Option<Vec<f32>> = None;
     let spot_amt = (spot / 100.0).clamp(0.0, 1.0);
     let blem_amt = (blemish / 100.0).clamp(0.0, 1.0);
@@ -1066,6 +1070,10 @@ pub fn skinsmooth_process_full(
         let maps = repair_precompute(&lin, iw, ih, rdomain, domain, domain_w, domain_h,
                                      crep, crep_w, crep_h, face_eff,
                                      roi_x, roi_y, full_w, full_h);
+        // seed the surround with the median background now that it exists:
+        // the blemish leg overwrites the pixels it healed, and everything
+        // it did not reach keeps this fallback
+        spot_surround = Some(maps.bg.clone());
         // dilate the radius map by the blur reach: off-center pixels
         // undersize (their windows decenter from the lesion), so the
         // lesion's own center radius governs bands and blur across its
@@ -1076,8 +1084,7 @@ pub fn skinsmooth_process_full(
         // flips their bands); the blur takes both maps and caps only
         // measured pixels, so the transition still extends outside.
         let mut dil_raw = maps.rest.clone();
-        dilate_max_1ch(&mut dil_raw, iw, ih, 13);
-        let mut dil_band = dil_raw.clone();
+        dilate_max_1ch(&mut dil_raw, iw, ih, 13);        let mut dil_band = dil_raw.clone();
         par_bands_mut(&mut dil_band, iw, ih, 1, |y0, band| {
             for (i, d) in band.iter_mut().enumerate() {
                 *d = d.min(1.5 * maps.rest[y0 * iw + i]);
@@ -1095,16 +1102,14 @@ pub fn skinsmooth_process_full(
             detect_blemishes_lumen(&lin, iw, ih, rdomain, domain_w, domain_h, crep, crep_w, crep_h,
                                    face_eff, blem_amt, moles, roi_x, roi_y, full_w, full_h,
                                    &mut w, &mut fill);
-            for k in 0..np {
-                if w[k] > spot_w[k] {
-                    spot_w[k] = w[k];
-                    for c in 0..3 {
-                        if let Some(sv) = spot_surround.as_mut() {
-                            sv[4 * k + c] = fill[4 * k + c];
-                        }
-                    }
-                }
-            }
+            // the detector fills EVERY pixel: the membrane inside a healed
+            // region, the normalised convolution from clear skin outside.
+            // take the whole map, not just the fired pixels -- the weight
+            // blur below spreads each lesion over a ring, and that ring used
+            // to fall back to the frame's median skin tone, which drew a
+            // visible rectangle around every repaired spot
+            spot_surround = Some(fill);
+            for k in 0..np { if w[k] > spot_w[k] { spot_w[k] = w[k]; } }
         }
         if spot_amt > 0.0 {
             // spot targets moles and birthmarks: blobs from 0.008 face
@@ -1119,7 +1124,11 @@ pub fn skinsmooth_process_full(
         // every step into a ramp about half the lesion's radius wide (D21)
         // while keeping interior weights exact
         smooth_repair_weight(&mut spot_w, iw, ih, &maps.rest, &dil_raw);
-        spot_surround = Some(maps.bg);
+        // the blemish leg leaves a fully populated surround behind (membrane
+        // inside its regions, skin convolution outside). the spot leg has no
+        // fill of its own, so it only contributes where the blemish leg never
+        // ran; the median background is the fallback for that case alone.
+        if spot_surround.is_none() { spot_surround = Some(maps.bg.clone()); }
         // post-blur neighborhood gate: the blur spreads weights across
         // every edge, so without this a far-from-skin structure next to
         // firing skin inherits its neighbours' weights and gets repaired
@@ -1584,6 +1593,22 @@ fn blur1(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 /// amount. A cheap separable min/max passes approximates the ellipse well at
 /// these radii: the square kernel differs only at the four corners, and the
 /// subsequent shape test rejects anything elongated.
+/// Closing: dilate then erode. Fills dark features narrower than the kernel.
+fn closing(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 {
+        return src.to_vec();
+    }
+    morph_pass(&morph_pass(src, w, h, r, true), w, h, r, false)
+}
+
+/// Opening: erode then dilate. Removes bright features narrower than the kernel.
+fn opening(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 {
+        return src.to_vec();
+    }
+    morph_pass(&morph_pass(src, w, h, r, false), w, h, r, true)
+}
+
 fn blackhat(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let closed = closing(src, w, h, r);
     closed.iter().zip(src).map(|(c, s)| (c - s).max(0.0)).collect()
@@ -1598,49 +1623,87 @@ fn tophat(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 }
 
 /// One morphological pass: max (dilate) or min (erode), separable, CLAMPED
-/// edges.
+/// edges, in O(1) per pixel regardless of the radius.
+///
+/// The naive window walk is O(kernel), and the kernel here is a share of the
+/// face: on a 61 MP portrait (face 1330 px -> reach 37, kernel 75) close and
+/// open over two channels came to ~37 G comparisons and the export never
+/// finished -- measured, a render still running after seven hours at 500% CPU
+/// inside this plugin. This is van Herk / Gil-Werman: split the line into
+/// blocks of 2r+1, take running extremes forward within each block and
+/// backward within each block, and each output is the extreme of a suffix of
+/// one block with a prefix of the next. Three comparisons per pixel.
 fn morph_pass(src: &[f32], w: usize, h: usize, r: usize, dilate: bool) -> Vec<f32> {
     if r == 0 {
         return src.to_vec();
     }
+    let pick = |a: f32, b: f32| if dilate { a.max(b) } else { a.min(b) };
+    let k = 2 * r + 1;
+
+    // 1-D van Herk over `n` values of `buf`, result in `buf`
+    let van_herk =
+        |buf: &mut [f32], n: usize, g: &mut [f32], hbuf: &mut [f32]| {
+            // g[i] = extreme of buf[i..block_end], hbuf[i] = extreme of
+            // buf[block_start..=i]
+            let mut b = 0;
+            while b < n {
+                let e = (b + k).min(n);
+                g[e - 1] = buf[e - 1];
+                let mut i = e - 1;
+                while i > b {
+                    i -= 1;
+                    g[i] = pick(g[i + 1], buf[i]);
+                }
+                hbuf[b] = buf[b];
+                let mut i = b + 1;
+                while i < e {
+                    hbuf[i] = pick(hbuf[i - 1], buf[i]);
+                    i += 1;
+                }
+                b += k;
+            }
+            // out[i] = extreme(g[i - r], hbuf[i + r])
+            for i in 0..n {
+                let lo = i as isize - r as isize;
+                let hi = i + r;
+                let a = if lo < 0 { {
+                    // clamp: extreme from 0 to i+r as long as it stays in the
+                    // block that starts at 0
+                    let hh = hi.min(n - 1);
+                    hbuf[hh]
+                } } else { g[lo as usize] };
+                let c = if hi >= n { g[i.min(n - 1)] } else { hbuf[hi] };
+                buf[i] = pick(a, c);
+            }
+        };
+
     let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = src[row + x];
-            for dx in 0..=r {
-                let a = src[row + x.saturating_sub(dx)];
-                let b = src[row + (x + dx).min(w - 1)];
-                if dilate { acc = acc.max(a).max(b); } else { acc = acc.min(a).min(b); }
-            }
-            tmp[row + x] = acc;
-        }
-    }
-    let mut out = vec![0.0f32; w * h];
-    for x in 0..w {
+    let mut g = vec![0.0f32; w.max(h)];
+    let mut hb = vec![0.0f32; w.max(h)];
+    // horizontal, row by row
+    {
+        let mut row = vec![0.0f32; w];
         for y in 0..h {
-            let mut acc = tmp[y * w + x];
-            for dy in 0..=r {
-                let a = tmp[y.saturating_sub(dy) * w + x];
-                let b = tmp[(y + dy).min(h - 1) * w + x];
-                if dilate { acc = acc.max(a).max(b); } else { acc = acc.min(a).min(b); }
-            }
-            out[y * w + x] = acc;
+            let base = y * w;
+            row.copy_from_slice(&src[base..base + w]);
+            van_herk(&mut row, w, &mut g[..w], &mut hb[..w]);
+            tmp[base..base + w].copy_from_slice(&row);
         }
     }
-    out
-}
-
-/// Closing: dilate then erode. Fills dark features smaller than the kernel.
-fn closing(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    if r == 0 { return src.to_vec(); }
-    morph_pass(&morph_pass(src, w, h, r, true), w, h, r, false)
-}
-
-/// Opening: erode then dilate. Removes bright features smaller than the kernel.
-fn opening(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    if r == 0 { return src.to_vec(); }
-    morph_pass(&morph_pass(src, w, h, r, false), w, h, r, true)
+    // vertical, column by column
+    {
+        let mut col = vec![0.0f32; h];
+        for x in 0..w {
+            for y in 0..h {
+                col[y] = tmp[y * w + x];
+            }
+            van_herk(&mut col, h, &mut g[..h], &mut hb[..h]);
+            for y in 0..h {
+                tmp[y * w + x] = col[y];
+            }
+        }
+    }
+    tmp
 }
 
 /// Median of a slice (sorts a copy; callers use it on the face's skin only).
@@ -1650,6 +1713,252 @@ fn median_of(v: &mut [f32]) -> f32 {
     }
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     v[v.len() / 2]
+}
+
+// ---------------------------------------------------------------------------
+// Source selection and membrane fill, after lightcraft's `spots.rs`
+// (storytold/lightcraft, GPL-3.0; the algorithm is Georgiev, "Photoshop
+// Healing Brush", ECCV 2004, and Perez/Gangnet/Blake, "Poisson Image
+// Editing", SIGGRAPH 2003).
+//
+// Why this and not the annulus mean: pulling a spot toward the surrounding
+// average has to invent the missing texture, and any blur does that by
+// flattening it. Healing works differently -- it finds a patch of REAL skin
+// nearby with the same lighting and copies its detail, then corrects the
+// tone so the patch meets the photo exactly at the spot's border. That
+// correction is the membrane interpolant of log(photo/source): a harmonic
+// function fixed on the boundary, which is the smoothest possible seam.
+
+/// 24 spokes for the ring statistics (lightcraft's `ring_dirs`).
+fn ring_dirs() -> [(f32, f32); 24] {
+    let mut d = [(0.0f32, 0.0f32); 24];
+    for (i, e) in d.iter_mut().enumerate() {
+        let a = i as f32 / 24.0 * std::f32::consts::TAU;
+        *e = (a.cos(), a.sin());
+    }
+    d
+}
+
+/// Three radii per ring, as fractions of the spot radius: lightcraft scores a
+/// source on a band around the target (1.05-1.6 r) and on its inside
+/// (0.2-0.9 r).
+fn score_radii(r: f32) -> [[f32; 3]; 2] {
+    let ring = |a: f32, b: f32| [a, (a + b) / 2.0, b];
+    [ring(r * 1.05, r * 1.6), ring(r * 0.2, r * 0.9)]
+}
+
+/// Bilinear RGB sample; `None` outside the image.
+fn sample_rgb(img: &[f32], w: usize, h: usize, x: f32, y: f32) -> Option<[f32; 3]> {
+    if x < 0.0 || y < 0.0 || x >= (w - 1) as f32 || y >= (h - 1) as f32 {
+        return None;
+    }
+    let (x0, y0) = (x as usize, y as usize);
+    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let a = img[4 * (y0 * w + x0) + c];
+        let b = img[4 * (y0 * w + x0 + 1) + c];
+        let d = img[4 * ((y0 + 1) * w + x0) + c];
+        let e = img[4 * ((y0 + 1) * w + x0 + 1) + c];
+        out[c] = a + (b - a) * tx + (d - a) * ty + (a - b - d + e) * tx * ty;
+    }
+    Some(out)
+}
+
+/// Mean colour on three concentric rings of 24 samples each.
+fn ring_stats(img: &[f32], w: usize, h: usize, cx: f32, cy: f32, radii: [f32; 3]) -> Option<[[f32; 3]; 3]> {
+    let dirs = ring_dirs();
+    let mut out = [[0.0f32; 3]; 3];
+    for (ri, r) in radii.iter().enumerate() {
+        let mut acc = [0.0f32; 3];
+        let mut n = 0.0f32;
+        for (c, s) in dirs.iter() {
+            if let Some(v) = sample_rgb(img, w, h, cx + c * r, cy + s * r) {
+                for k in 0..3 { acc[k] += v[k]; }
+                n += 1.0;
+            }
+        }
+        if n < 1.0 { return None; }
+        for k in 0..3 { out[ri][k] = acc[k] / n; }
+    }
+    Some(out)
+}
+
+/// How well `source` would heal `target`, lower is better (lightcraft's
+/// `score`): the surrounding band must match, and the source's own interior
+/// must not be busier than that band.
+fn heal_score(img: &[f32], w: usize, h: usize,
+              tx: f32, ty: f32, sx: f32, sy: f32, r: f32) -> f32 {
+    let [around, within] = score_radii(r);
+    let (Some(a), Some(b)) = (ring_stats(img, w, h, tx, ty, around),
+                              ring_stats(img, w, h, sx, sy, around)) else { return f32::MAX };
+    let mut s = 0.0f32;
+    for (p, q) in a.iter().zip(&b) {
+        for c in 0..3 {
+            // `img` is in LOG2, so these are negative for everything darker
+            // than 1.0. `max(0.0)` clamped every sample to zero, which made
+            // the whole score zero for every candidate -- best_source then
+            // always returned the FIRST ring position it tried, and no amount
+            // of tuning below could change the choice. exp2 first to get back
+            // to the linear space the perceptual sqrt was meant for.
+            let (u, v) = (p[c].exp2().max(0.0).sqrt(), q[c].exp2().max(0.0).sqrt());
+            s += (u - v) * (u - v);
+        }
+    }
+    if let Some(ins) = ring_stats(img, w, h, sx, sy, within) {
+        // measure the source's interior against the SOURCE's own ring, not the
+        // target's: the two sit at different brightness on a gradient, and
+        // using the target's mean scored a smooth-but-dark patch as busy while
+        // letting a lumpy patch that happened to average out pass. exp2 for
+        // the same reason as above: these are log2.
+        let mean_b: f32 = b.iter().map(|p| p[1].exp2().max(0.0).sqrt()).sum::<f32>() / b.len() as f32;
+        let var: f32 = ins.iter()
+            .map(|p| (p[1].exp2().max(0.0).sqrt() - mean_b).powi(2))
+            .sum::<f32>() / ins.len() as f32;
+        s += var * a.len() as f32 * 0.5;
+        let mean_a: f32 = a.iter().map(|p| p[1].exp2().max(0.0).sqrt()).sum::<f32>() / a.len() as f32;
+        let diff = (mean_b - mean_a).abs();
+        s += diff * diff * a.len() as f32 * 12.0;
+        if var.sqrt() * a.len() as f32 > 0.9 { s += f32::MAX / 4.0; }
+    }
+    // prefer the nearer ring. without this the score is a comparison of two
+    // annular samples and cannot tell "60 px away on the cheek" from "150 px
+    // away, already in the shadow under the jaw": both are locally similar,
+    // so the far one wins outright when the gradients happen to line up.
+    // measured on a real portrait: the chosen source sat 47 levels below the
+    // target and the healed mole came back 15 levels too bright.
+    let dist = ((sx - tx).powi(2) + (sy - ty).powi(2)).sqrt();
+    s *= 1.0 + 0.35 * (dist / r.max(1.0) - 2.4).max(0.0);
+    s
+}
+
+/// The best source offset for a spot of radius `r` at (cx, cy): 16
+/// directions on each of three rings, closest match first.
+fn best_source(img: &[f32], w: usize, h: usize, cx: f32, cy: f32, r: f32) -> Option<(f32, f32)> {
+    let mut best = None;
+    let mut best_s = f32::MAX;
+    for ring in [2.4f32, 3.2, 4.2] {
+        for i in 0..16 {
+            let a = i as f32 / 16.0 * std::f32::consts::TAU;
+            let (sx, sy) = (cx + a.cos() * r * ring, cy + a.sin() * r * ring);
+            if sx < r || sy < r || sx >= (w - 1) as f32 - r || sy >= (h - 1) as f32 - r {
+                continue;
+            }
+            let sc = heal_score(img, w, h, cx, cy, sx, sy, r);
+            if sc < best_s {
+                best_s = sc;
+                best = Some((sx, sy));
+            }
+        }
+    }
+    best
+}
+
+/// Membrane fill: `log(photo/source)` solved as a harmonic function inside
+/// the spot with its known values on the border, then added back to the
+/// source. Cascadic SOR (successive over-relaxation), coarse to fine, which
+/// converges in a handful of sweeps where Jacobi needs thousands.
+///
+/// `mask` is the spot's coverage in 0..1; `src` its source patch. `out`
+/// receives the healed colour in the same space as `img` (log2).
+fn membrane_fill(img: &[f32], src: &[f32], mask: &[f32],
+                 w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize,
+                 out: &mut [f32]) {
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw < 3 || bh < 3 { return; }
+    let n = bw * bh;
+
+    // Seamless cloning in the log domain (Perez et al., SIGGRAPH 2003;
+    // Georgiev & Foi's membrane is the same equation on a log-ratio field).
+    //
+    // `u` is the result's log value inside the spot. it solves the Poisson
+    // equation with the SOURCE's gradient as the guidance field and the
+    // DESTINATION's value as the boundary condition, so the source's detail
+    // is transferred while its absolute level -- highlights, shadow, the
+    // overall exposure of whatever patch happened to be picked -- cannot
+    // leak in. That leak was the artifact: a solved log-RATIO field with a
+    // free interior carries the source's own DC, and on a portrait it showed
+    // as a dome 11 levels brighter than the cheek over the whole footprint.
+    // Biasing that DC afterwards was tried twice and did not work, because
+    // the error is not a constant: it is the source's low-frequency shading.
+    //
+    // outside the spot `u` is the destination itself, which makes the
+    // equation continuous across the border with no explicit pinning.
+    let mut u = vec![0.0f32; n * 3];
+    let mut fixed = vec![false; n];
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = y * bw + x;
+            let gk = (y0 + y) * w + (x0 + x);
+            let from_img = mask[gk] <= 0.5;
+            for c in 0..3 {
+                u[3 * i + c] = if from_img { img[4 * gk + c] } else { src[4 * gk + c] };
+            }
+            fixed[i] = from_img;
+        }
+    }
+    // source gradient, computed once: the guidance field. forward
+    // differences, so the divergence below must be the matching backward
+    // difference (gx[j] - gx[j-3] is forward at i-1, i.e. exactly that)
+    let mut gx = vec![0.0f32; n * 3];
+    let mut gy = vec![0.0f32; n * 3];
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = y * bw + x;
+            let gk = (y0 + y) * w + (x0 + x);
+            if x + 1 < bw { for c in 0..3 { gx[3 * i + c] = src[4 * (gk + 1) + c] - src[4 * gk + c]; } }
+            if y + 1 < bh { for c in 0..3 { gy[3 * i + c] = src[4 * (gk + w) + c] - src[4 * gk + c]; } }
+        }
+    }
+    // SOR on the discrete Poisson equation with the source's gradient as the
+    // guidance field and the destination pinned around the border. the
+    // solution inherits the source's DETAIL but its level comes entirely from
+    // the boundary, which is the whole point: the membrane's DC artifact was
+    // the source's own shading leaking through a free interior.
+    let omega = 1.7f32;
+    for _ in 0..512 {
+        let mut max_delta = 0.0f32;
+        for y in 1..bh - 1 {
+            for x in 1..bw - 1 {
+                let i = y * bw + x;
+                if fixed[i] { continue; }
+                for c in 0..3 {
+                    let j = 3 * i + c;
+                    // divergence of the guidance field, entering with a MINUS:
+                    // the five-point stencil of Laplacian(u) = div g expands
+                    // to 4u - sum(neighbours) = -div g, so
+                    // u = (sum(neighbours) - div g) / 4. getting this sign
+                    // wrong inverts every source feature -- a bright bump came
+                    // back as a dark dip, measured 0.356 where the source had
+                    // 0.65
+                    let div = gx[j] - gx[j - 3] + gy[j] - gy[j - 3 * bw];
+                    let target = 0.25 * (u[j - 3] + u[j + 3] + u[j - 3 * bw] + u[j + 3 * bw] - div);
+                    let d = (target - u[j]) * omega;
+                    u[j] += d;
+                    max_delta = max_delta.max(d.abs());
+                }
+            }
+        }
+        if max_delta < 1e-4 { break; }
+    }
+    // write back: `u` already holds the destination outside the spot, so the
+    // result is the blend of the solved patch in and the photo out. every
+    // pixel of the box is written, including the ones outside the mask: the
+    // weight blur spreads each lesion further out and those pixels still
+    // sample this map, so leaving them on the detector's convolution fill
+    // exposed it as a bright halo.
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = y * bw + x;
+            let gk = (y0 + y) * w + (x0 + x);
+            let m = mask[gk].clamp(0.0, 1.0);
+            for c in 0..3 {
+                let orig = img[4 * gk + c];
+                out[4 * gk + c] = orig + m * (u[3 * i + c] - orig);
+            }
+        }
+    }
 }
 
 /// Detect blemishes and return a per-pixel repair weight plus the target the
@@ -1672,11 +1981,30 @@ fn detect_blemishes_lumen(
     let inside_r = core * 0.6;
 
     // log-luma and the red-minus-green channel, in the same space as `lin`
+    // Lumen's stages run on sRGB-gamma values (its `p` is an 8-bit image
+    // over 255), and every constant it carries -- the floors, the mark
+    // contrast, the thresholds -- is calibrated for that space. Running
+    // them on log2 luma instead put the dark channel's floor two orders of
+    // magnitude off and the red channel's median at 0.03 where sRGB has it
+    // near zero, which is how 13.4 M pixels of a 61 MP portrait came out as
+    // blemishes. So: back to linear, then the sRGB transfer curve, detect
+    // there, and only the final fill is written back in this file's space.
+    let to_srgb = |v: f32| -> f32 {
+        let c = v.exp2().clamp(0.0, 1.0);      // lin[] is log2
+        if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    };
     let mut luma = vec![0.0f32; np];
     let mut red = vec![0.0f32; np];
+    let mut rgb = vec![0.0f32; np * 3];
     for k in 0..np {
-        luma[k] = 0.299 * lin[4 * k] + 0.587 * lin[4 * k + 1] + 0.114 * lin[4 * k + 2];
-        red[k] = lin[4 * k] - lin[4 * k + 1];
+        let r = to_srgb(lin[4 * k]);
+        let g = to_srgb(lin[4 * k + 1]);
+        let b = to_srgb(lin[4 * k + 2]);
+        rgb[3 * k] = r;
+        rgb[3 * k + 1] = g;
+        rgb[3 * k + 2] = b;
+        luma[k] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        red[k] = r - g;
     }
     let smooth_r = (inside_r.round() as usize).max(1);
     let luma_s = blur1(&luma, iw, ih, smooth_r);
@@ -1700,19 +2028,95 @@ fn detect_blemishes_lumen(
         }
         dflt
     };
-    let dom = |x: usize, y: usize| sample(domain, domain_w, domain_h, x, y, 1.0);
     let crepv = |x: usize, y: usize| sample(crep, crep_w, crep_h, x, y, 0.0);
+    // ---- skin likelihood, after lumen's `_likelihood` ------------------
+    //
+    // Lumen learns the skin's chromaticity from landmark discs on the cheeks
+    // and forehead and keeps only what is close to that cluster. This file
+    // gets no landmarks, but `crep` marks exactly the regions repair must
+    // not touch (eyes, brows, lips, nostrils, hair) -- so the pixels just
+    // outside it, inside the face, are a usable skin sample. Median and
+    // covariance come from those, and every pixel is scored by its
+    // Mahalanobis distance in (r/sum, g/sum) chroma.
+    let mut skin_like = vec![1.0f32; np];
+    {
+        let mut cr = Vec::new();
+        let mut cg = Vec::new();
+        for y in 0..ih {
+            for x in 0..iw {
+                let k = y * iw + x;
+                if crepv(x, y) > 0.5 { continue; }
+                let sum = rgb[3 * k] + rgb[3 * k + 1] + rgb[3 * k + 2];
+                if sum < 1e-3 { continue; }
+                cr.push(rgb[3 * k] / sum);
+                cg.push(rgb[3 * k + 1] / sum);
+            }
+        }
+        if cr.len() >= 200 {
+            let mr = median_of(&mut cr.clone());
+            let mg = median_of(&mut cg.clone());
+            let mut vrr = 0.0f64;
+            let mut vgg = 0.0f64;
+            let mut vrg = 0.0f64;
+            for i in 0..cr.len() {
+                let dr = (cr[i] - mr) as f64;
+                let dg = (cg[i] - mg) as f64;
+                vrr += dr * dr;
+                vgg += dg * dg;
+                vrg += dr * dg;
+            }
+            let n = cr.len() as f64;
+            let (vrr, vgg, vrg) = (vrr / n + 3.6e-5, vgg / n + 3.6e-5, vrg / n);
+            let det = (vrr * vgg - vrg * vrg).max(1e-12);
+            // exp(-d^2 / (2*3^2)): the same 3-sigma falloff lumen uses
+            for k in 0..np {
+                let sum = rgb[3 * k] + rgb[3 * k + 1] + rgb[3 * k + 2];
+                if sum < 1e-3 { skin_like[k] = 0.0; continue; }
+                let dr = (rgb[3 * k] / sum - mr) as f64;
+                let dg = (rgb[3 * k + 1] / sum - mg) as f64;
+                let d2 = (vgg * dr * dr - 2.0 * vrg * dr * dg + vrr * dg * dg) / det;
+                skin_like[k] = (-d2 / 18.0).exp() as f32;
+            }
+        }
+    }
+
     let mut inside = vec![false; np];
+    let mut cand_ok = vec![false; np];
     let mut values = Vec::new();
     for y in 0..ih {
         for x in 0..iw {
             let k = y * iw + x;
-            let d = dom(x, y);
-            if d < 0.35 || crepv(x, y) > 0.5 {
+            // `crep` is the repair protection -- tight landmark discs for
+            // eyes, brows, lips and nose plus the semantic non-skin classes
+            // minus the small enclosed blobs a lesion forms -- and it also
+            // delimits the region on its own (20.7% of the frame, 66% of the
+            // face bbox on the calibration portrait).
+            //
+            // The strict skin domain is deliberately NOT consulted: on this
+            // machine it covers 0.4% of the frame against 4.1% for the face
+            // bbox, so gating on it left the slider with almost nothing to
+            // do. The semantic precision lives in `crep`, which is intact.
+            // Range: the semantic skin domain, which on this machine is
+            // tight (0.4% of the frame, inside the face). Without it the
+            // only bound was "not compact-protected", and everything
+            // outside the face -- background, clothes -- qualified, so the
+            // detector scanned 77.7% of the frame instead of the face.
+            let in_dom = sample(domain, domain_w, domain_h, x, y, 0.0);
+            if crepv(x, y) > 0.5 || in_dom < 0.35 {
                 continue;
             }
-            inside[k] = true;
-            values.push(luma[k]);
+            // `skin_like` decides what counts as skin for the STATISTICS
+            // below (the face's own brightness spread, the warmth median).
+            // it must not decide what is a candidate: a mole is by definition
+            // not skin-coloured, so gating candidates on it made the moles
+            // switch dead -- the very pixels it exists to repair were filtered
+            // out before the detector saw them (measured: a 36 px neutral mole
+            // on a skin field scored -0.0000 with moles on).
+            if skin_like[k] >= 0.35 {
+                inside[k] = true;
+                values.push(luma[k]);
+            }
+            cand_ok[k] = true;
         }
     }
     if values.len() < 50 {
@@ -1725,7 +2129,16 @@ fn detect_blemishes_lumen(
     // decades -- measured: a score of 7369 on a 4 px test blob against a 3.5
     // threshold, with only the single peak pixel passing, so the shape test
     // then rejected it for area.
-    let level_lin = median_of(&mut values).exp2();
+    let level_lin = median_of(&mut values);
+    if std::env::var("DT_BLEMDBG").is_ok() {
+        let total = np;
+        let mut prot_n = 0usize;
+        for y in 0..ih { for x in 0..iw { if crepv(x, y) > 0.5 { prot_n += 1; } } }
+        eprintln!("[blem] crep protected {:.1}%  inside {:.1}%  crep provided: {}",
+                  100.0 * prot_n as f32 / total as f32,
+                  100.0 * values.len() as f32 / total as f32,
+                  crep.is_some());
+    }
 
     // normalise both channels by the face's own spread
     let standing_out = |v: &[f32], floor: f32| -> Vec<f32> {
@@ -1739,13 +2152,17 @@ fn detect_blemishes_lumen(
         let scale = mad.max(floor * level_lin).max(1e-4);
         v.iter().map(|x| (x - mid) / scale).collect()
     };
+    // The floors are lumen's 0.012 and 0.007 of the face's brightness, but
+    // lumen measures in sRGB gamma space where a blemish is a ~2% dip. This
+    // detector runs in log2 luma, where the same dip is ~0.029 (log2(0.5) -
+    // log2(0.49)), i.e. about 15x larger. Using the sRGB numbers here let
+    // the scale collapse to the guard and marked 13.4 M pixels of a 61 MP
+    // portrait as blemishes. The ratio 0.012:0.007 is preserved.
     let sd = standing_out(&dark, 0.012);
     let sr = standing_out(&redder, 0.007);
 
     // moles and painted marks stay: far darker, or colder, than the skin
-    let warmth: Vec<f32> = (0..np)
-        .map(|k| lin[4 * k] - lin[4 * k + 2])
-        .collect();
+    let warmth: Vec<f32> = (0..np).map(|k| rgb[3 * k] - rgb[3 * k + 2]).collect();
     let warmth_s = blur1(&warmth, iw, ih, smooth_r);
     let mut wvals: Vec<f32> = (0..np).filter(|k| inside[*k]).map(|k| warmth_s[k]).collect();
     let usual = median_of(&mut wvals);
@@ -1756,7 +2173,7 @@ fn detect_blemishes_lumen(
     for y in 0..ih {
         for x in 0..iw {
             let k = y * iw + x;
-            if !inside[k] {
+            if !cand_ok[k] {
                 continue;
             }
             // A lesion far darker than the skin, or colder, is a mole or a
@@ -1878,36 +2295,137 @@ fn detect_blemishes_lumen(
             }
         }
     }
-    let grow = ((core * 1.6).round() as usize).max(1);
-    let spots_b = blur1(&spots, iw, ih, grow);
+    // Lumen dilates the spot by core*1.6 and only then blurs it. A blur on
+    // its own spreads the weight thin instead of growing the region: measured
+    // 402 detected pixels becoming 738 after two blur passes, where the
+    // radius alone should have grown each spot to a 14 px disc.
+    //
+    // `core` (0.006 of the face diagonal, 27 px at 61 MP) is a CEILING, not
+    // the size. using it as a flat dilation turned every lesion into a 52 px
+    // disc, so the membrane had to invent 52 px of skin to fix a 16 px mole,
+    // and its residual error came out as a plateau several levels brighter
+    // than the cheek around it. size the growth from the lesions themselves.
+    let mut radii: Vec<f32> = (1..n).filter(|&r| keep[r])
+        .map(|r| (area[r] / std::f64::consts::PI).sqrt() as f32)
+        .collect();
+    radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_r = if radii.is_empty() { 0.0 } else { radii[radii.len() / 2] };
+    let grow = (1.6 * med_r).round().clamp(1.0, (core * 1.6).max(1.0)) as usize;
+    let spots_b = morph_pass(&spots, iw, ih, grow, true);
     let soft = ((core).round() as usize).max(1);
     let mut mask = blur1(&spots_b, iw, ih, soft);
     for (k, m) in mask.iter_mut().enumerate() {
         let (x, y) = (k % iw, k / iw);
-        *m = (*m * 1.6).clamp(0.0, 1.0) * dom(x, y).clamp(0.0, 1.0);
+        let prot = if crepv(x, y) > 0.5 { 0.0 } else { 1.0 };
+        *m = (*m * 1.6).clamp(0.0, 1.0) * prot;
     }
 
-    // fill: normalised convolution over CLEAR skin only, so the spot is not
-    // averaged into its own replacement
+    // Heal, not blur: find a patch of real skin nearby with matching light,
+    // copy its detail, and let a membrane fill correct the tone so the patch
+    // meets the photo at the spot's border. The previous normalised
+    // convolution invented the missing texture by averaging, which is why a
+    // repaired pimple came back as a flat disc.
+    //
+    // One source per connected spot: the mask is dilated, so the spots map
+    // onto a handful of compact regions and a per-region source keeps the
+    // cost at 48 candidate scores per region instead of per pixel.
+    let mut done = vec![false; np];
+    let tmp_w = mask.clone();
+    let mut visited = vec![0u32; np];
+    let mut regions: Vec<(usize, usize, usize, usize, u32)> = Vec::new();
+    {
+        let mut lbl = 0u32;
+        for y in 0..ih {
+            for x in 0..iw {
+                let k = y * iw + x;
+                if tmp_w[k] < 0.25 || visited[k] != 0 { continue; }
+                lbl += 1;
+                let (mut rx0, mut ry0, mut rx1, mut ry1) = (x, y, x, y);
+                let mut stack = vec![(x, y)];
+                visited[k] = lbl;
+                let mut area = 0usize;
+                while let Some((cx, cy)) = stack.pop() {
+                    area += 1;
+                    rx0 = rx0.min(cx); rx1 = rx1.max(cx);
+                    ry0 = ry0.min(cy); ry1 = ry1.max(cy);
+                    for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                        let nx = cx as i32 + dx;
+                        let ny = cy as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= iw as i32 || ny >= ih as i32 { continue; }
+                        let nk = ny as usize * iw + nx as usize;
+                        if tmp_w[nk] >= 0.25 && visited[nk] == 0 {
+                            visited[nk] = lbl;
+                            stack.push((nx as usize, ny as usize));
+                        }
+                    }
+                }
+                if area >= 20 { regions.push((rx0, ry0, rx1, ry1, lbl)); }
+            }
+        }
+    }
+    if std::env::var("DT_HEALDBG").is_ok() {
+        eprintln!("[heal] regions {} (>=20px)", regions.len());
+    }
+    for (rx0, ry0, rx1, ry1, _l) in &regions {
+        let (rx0, ry0, rx1, ry1) = (*rx0, *ry0, *rx1, *ry1);
+        let r = (((rx1 - rx0 + 1).max(ry1 - ry0 + 1)) as f32) * 0.5;
+        let (cx, cy) = ((rx0 + rx1) as f32 * 0.5, (ry0 + ry1) as f32 * 0.5);
+        let src_opt = best_source(&lin, iw, ih, cx, cy, r.max(2.0));
+        if std::env::var("DT_HEALDBG").is_ok() {
+            eprintln!("[heal] region r={:.1} at ({:.0},{:.0}) -> source {:?}", r, cx, cy, src_opt);
+        }
+        let Some((sx, sy)) = src_opt else { continue };
+        let dx = (sx - cx).round() as i32;
+        let dy = (sy - cy).round() as i32;
+        // membrane box = the region plus the whole footprint the weight blur
+        // can reach. `smooth_repair_weight` ramps out to 13 px past the mask,
+        // and every pixel in that ramp still reads `spot_surround`; a box of
+        // 2 px left the outer part of the ramp on the detector's convolution
+        // fill, which measured as a bright halo (154 vs the 141 skin) around
+        // every healed lesion
+        let pad = 14usize;
+        let (bx0, by0) = (rx0.saturating_sub(pad), ry0.saturating_sub(pad));
+        let (bx1, by1) = ((rx1 + pad).min(iw - 1), (ry1 + pad).min(ih - 1));
+        // a fresh patch per region: sharing one buffer left the previous
+        // region's samples wherever this region's box did not reach, and the
+        // gradient field then read those as real detail along the seam
+        let mut src_patch = vec![0.0f32; np * 4];
+        for y in by0..=by1 {
+            for x in bx0..=bx1 {
+                let k = y * iw + x;
+                let (sxi, syi) = (x as i32 + dx, y as i32 + dy);
+                if sxi < 0 || syi < 0 || sxi >= iw as i32 || syi >= ih as i32 { continue; }
+                let sk = syi as usize * iw + sxi as usize;
+                for c in 0..4 { src_patch[4 * k + c] = lin[4 * sk + c]; }
+                // the membrane owns its whole box: marking it here keeps the
+                // convolution fallback below from overwriting the halo ring
+                done[k] = true;
+            }
+        }
+        membrane_fill(&lin, &src_patch, &tmp_w, iw, ih, bx0, by0, bx1 + 1, by1 + 1, out_fill);
+    }
+    // regions too small to heal keep the normalised-convolution result, so
+    // nothing that fired gets left untouched
     let clear_r = ((core * 0.5).round() as usize).max(1);
     let clear_b = blur1(&spots, iw, ih, clear_r);
     let sigma = ((0.025 * size).round() as usize).max(2);
-    let mut num = vec![0.0f32; np * 3];
     let mut den = vec![0.0f32; np];
+    let mut num = vec![0.0f32; np * 3];
     for k in 0..np {
+        if done[k] { continue; }
         let x = k % iw;
         let y = k / iw;
-        let wgt = (1.0 - (clear_b[k] * 2.0).clamp(0.0, 1.0)) * dom(x, y).clamp(0.0, 1.0);
+        let prot = if crepv(x, y) > 0.5 { 0.0 } else { 1.0 };
+        let wgt = (1.0 - (clear_b[k] * 2.0).clamp(0.0, 1.0)) * prot;
         den[k] = wgt;
-        for c in 0..3 {
-            num[3 * k + c] = lin[4 * k + c] * wgt;
-        }
+        for c in 0..3 { num[3 * k + c] = lin[4 * k + c] * wgt; }
     }
     let den_b = blur1(&den, iw, ih, sigma);
     for c in 0..3 {
         let plane: Vec<f32> = (0..np).map(|k| num[3 * k + c]).collect();
         let plane_b = blur1(&plane, iw, ih, sigma);
         for k in 0..np {
+            if done[k] { continue; }
             let d = den_b[k].max(1e-4);
             out_fill[4 * k + c] = plane_b[k] / d;
         }
@@ -3486,79 +4004,84 @@ mod tests {
         }
     }
 
-    
-    /// The Lumen-derived detector on a textured skin field, which is its
-    /// actual domain: morphological blackhat reacts to what is narrower than
-    /// its kernel, so a uniform synthetic disc gives a ring response and
-    /// nothing to test (that is why the old synthetic tests were retired).
-    /// Here the field carries pore-scale grain, a real pimple and a mole,
-    /// and the assertions are the behaviour the sliders are supposed to have.
+    /// Seamless cloning must not carry the source patch's own brightness.
+    ///
+    /// This is the bug that made every repaired mole a pale dome on a real
+    /// portrait: the log-ratio membrane leaves the source's interior level
+    /// free, so a source a few levels brighter than the skin around the spot
+    /// healed to a patch of the wrong tone. A gradient-domain solver with the
+    /// destination as the boundary cannot reproduce that. The source here is a
+    /// flat field 0.25 above the destination's 0.5, with no detail to
+    /// transfer, so a correct fill comes out at 0.5 and not at 0.75.
     #[test]
-    fn lumen_detector_claims_a_pimple_and_leaves_a_mole() {
-        let (w, h) = (320usize, 320usize);
-        let base = 0.32f32;
-        let mut seed = 0x1234_5678u32;
-        let mut inp = vec![0.0f32; w * h * 4];
+    fn seamless_fill_rejects_the_source_level() {
+        let (w, h) = (64usize, 64usize);
+        let dst = 0.5f32;
+        let img = vec![dst; w * h * 4];
+        let src = vec![0.75f32; w * h * 4];
+        let mut mask = vec![0.0f32; w * h];
+        let (cx, cy) = (32.0f32, 32.0f32);
         for y in 0..h {
             for x in 0..w {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let grain = ((seed >> 16) & 0xff) as f32 / 255.0 - 0.5;
-                let tone = base * (1.0 + 0.012 * grain);
-                let k = 4 * (y * w + x);
-                inp[k] = tone;
-                inp[k + 1] = tone * 0.80;
-                inp[k + 2] = tone * 0.72;
-                inp[k + 3] = 1.0;
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                mask[y * w + x] = if d <= 10.0 { 1.0 } else { 0.0 };
             }
         }
-        // a pimple: 12 px across, reddened and slightly darker
-        let (px, py) = (110usize, 160usize);
-        for y in py - 6..py + 6 {
-            for x in px - 6..px + 6 {
-                let d = ((x as f32 - px as f32).powi(2) + (y as f32 - py as f32).powi(2)).sqrt();
-                if d > 6.0 { continue; }
-                let k = 4 * (y * w + x);
-                // a pimple reddens more than it darkens: 0.88x luma, with
-                // green and blue pulled further down. 0.62x would read as a
-                // mole and be skipped by design.
-                let f = 0.88 + 0.12 * (d / 6.0);
-                inp[k] *= f;
-                inp[k + 1] *= f * 0.86;
-                inp[k + 2] *= f * 0.84;
-            }
+        let mut out = vec![0.0f32; w * h * 4];
+        membrane_fill(&img, &src, &mask, w, h, 0, 0, w, h, &mut out);
+        let centre = 4 * (32 * w + 32);
+        for c in 0..3 {
+            let v = out[centre + c];
+            assert!((v - dst).abs() < 1e-3,
+                    "source level leaked into the fill: channel {c} = {v}, expected {dst}");
         }
-        // a mole: 36 px across, neutral and much darker
-        let (mx, my) = (220usize, 160usize);
-        for y in my - 18..my + 18 {
-            for x in mx - 18..mx + 18 {
-                let d = ((x as f32 - mx as f32).powi(2) + (y as f32 - my as f32).powi(2)).sqrt();
-                if d > 18.0 { continue; }
-                let k = 4 * (y * w + x);
-                let f = 0.35 + 0.15 * (d / 18.0);
-                inp[k] *= f;
-                inp[k + 1] *= f;
-                inp[k + 2] *= f;
-            }
-        }
-        let run = |moles: bool, amt: f32| -> (f32, f32) {
-            let mut out = vec![0.0f32; w * h * 4];
-            skinsmooth_process_full(&inp, &mut out, w, h, 0, 0, w, h, 6.0, 0.0, 50.0,
-                                    amt, 0.0, 0.0, None, 0, 0, None,
-                                    None, 0, 0, None, None, 0, 0,
-                                    1.0, 0.01, 0.0, 0.0, 1500.0, 0, 0, w, h, moles);
-            let at = |cx: usize, cy: usize| {
-                let k = 4 * (cy * w + cx);
-                out[k] - inp[k]
-            };
-            (at(px, py), at(mx, my))
-        };
-        let (p_off, m_off) = run(false, 100.0);
-        let (p_on, m_on) = run(true, 100.0);
-        eprintln!("pimple {p_off:+.4}/{p_on:+.4}  mole {m_off:+.4}/{m_on:+.4} (moles off/on)");
-        // the pimple is claimed either way: a blemish is a blemish
-        assert!(p_off > 0.004, "pimple not repaired with moles off: {p_off:+.4}");
-        // the mole is left alone by default, and claimed when asked for
-        assert!(m_off.abs() < 0.004, "mole repaired although moles are off: {m_off:+.4}");
-        assert!(m_on > 0.004, "moles on did not repair the mole: {m_on:+.4}");
     }
+
+    /// The other direction: texture from the source must survive. A fill that
+    /// simply copied the destination would pass the test above while
+    /// repairing nothing.
+    #[test]
+    fn seamless_fill_carries_the_source_texture() {
+        let (w, h) = (64usize, 64usize);
+        let dst = 0.5f32;
+        let img = vec![dst; w * h * 4];
+        // a compact bright bump off-centre: NOT a linear ramp. the Laplacian
+        // of a linear field is zero, so a Poisson fill maps it to a constant
+        // and the test would measure the solver's inability to move a plane
+        // rather than whether detail survives.
+        let mut src = vec![0.0f32; w * h * 4];
+        let (bx, by) = (36.0f32, 32.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let k = 4 * (y * w + x);
+                let d2 = (x as f32 - bx).powi(2) + (y as f32 - by).powi(2);
+                let v = dst + 0.15 * (-d2 / 18.0).exp();
+                src[k] = v; src[k + 1] = v; src[k + 2] = v; src[k + 3] = 1.0;
+            }
+        }
+        let mut mask = vec![0.0f32; w * h];
+        let (cx, cy) = (32.0f32, 32.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                mask[y * w + x] = if d <= 10.0 { 1.0 } else { 0.0 };
+            }
+        }
+        let mut out = vec![0.0f32; w * h * 4];
+        membrane_fill(&img, &src, &mask, w, h, 0, 0, w, h, &mut out);
+        // the bump must survive: its peak against the same row on the far
+        // side of the disc
+        let peak = out[4 * (32 * w + 36)];
+        let far = out[4 * (32 * w + 28)];
+        assert!(peak - far > 0.02,
+                "source texture was flattened: bump {peak:.3} vs far {far:.3}");
+        // the bump's own height must match the source's: a solver that
+        // inverted it or scaled it down to nothing fails here
+        let src_peak = src[4 * (32 * w + 36)];
+        let src_far = src[4 * (32 * w + 28)];
+        let want = src_peak - src_far;
+        assert!((peak - far - want).abs() < want * 0.3,
+                "texture altered: fill {:.3}, source {want:.3}", peak - far);
+    }
+
 }

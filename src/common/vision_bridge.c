@@ -725,6 +725,49 @@ static void _region_to_mask(JsonArray *arr, const int mw, const int mh, float *m
   }
 }
 
+// Raster width for the exclusion maps, grown so the face stays resolvable.
+//
+// The landmark discs and their halos are sized from the FACE diagonal, but
+// the raster runs at a fixed 512 columns whatever the framing. On a
+// full-body shot the face lands on a 52x47 patch and a 0.30*face_diag eye
+// halo alone is a third of the face's width, so protect saturated the
+// whole face box (measured 0.91 mean) and both repair sliders and the
+// smoothing slider had nothing left to act on. Scaling the raster with the
+// face keeps the geometry proportionate; the cap keeps a close-up from
+// asking for a gigabyte of mask.
+static int _excl_width_for(JsonNode *root, const int img_w)
+{
+  int w = DT_VISION_EXCL_WIDTH;
+  if(img_w <= 0) return w;
+  JsonArray *faces
+      = json_object_get_array_member(json_node_get_object(root), "faces");
+  if(!faces) return w;
+  // the largest face decides: a group shot should not shrink the mask for
+  // the one subject being retouched
+  float best = 0.0f;
+  const guint nf = json_array_get_length(faces);
+  for(guint f = 0; f < nf; f++)
+  {
+    JsonObject *fo = json_array_get_object_element(faces, f);
+    if(!fo) continue;
+    JsonArray *rect = json_object_get_array_member(fo, "rect");
+    if(!rect || json_array_get_length(rect) < 4) continue;
+    // rect is normalized with a BOTTOM-left origin; only its size matters
+    const float rw = json_array_get_double_element(rect, 2);
+    const float rh = json_array_get_double_element(rect, 3);
+    const float diag = sqrtf(rw * rw + rh * rh);
+    if(diag > best) best = diag;
+  }
+  if(best <= 0.0f) return w;
+  // the width that puts the face diagonal at DT_VISION_EXCL_MIN_FACE_PX
+  const float want = DT_VISION_EXCL_MIN_FACE_PX / best;
+  w = (int)(want + 0.5f);
+  // round up to a multiple of 64: keeps the row stride friendly and makes
+  // the value stable against landmark jitter between analyses
+  w = ((w + 63) / 64) * 64;
+  return CLAMPS(w, DT_VISION_EXCL_WIDTH, DT_VISION_EXCL_WIDTH_MAX);
+}
+
 // even-odd scanline fill of a closed polygon (normalized, top-left)
 // into the mask
 static void _fill_polygon(JsonArray *arr, const int mw, const int mh, float *mask)
@@ -784,7 +827,8 @@ static void _fill_polygon(JsonArray *arr, const int mw, const int mh, float *mas
 }
 
 static void _region_stats(JsonArray *arr, const int mw, const int mh, float *cx,
-                          float *cy, float *diag_px, float *height)
+                          float *cy, float *diag_px, float *height,
+                          float *short_px)
 {
   const guint n = json_array_get_length(arr);
   float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, sx = 0.0f, sy = 0.0f;
@@ -799,11 +843,14 @@ static void _region_stats(JsonArray *arr, const int mw, const int mh, float *cx,
     y0 = MIN(y0, y); y1 = MAX(y1, y);
     sx += x; sy += y; m++;
   }
-  if(!m) { *diag_px = 0.0f; *height = 0.0f; *cx = 0.0f; *cy = 0.0f; return; }
+  if(!m) { *diag_px = 0.0f; *height = 0.0f; *cx = 0.0f; *cy = 0.0f; *short_px = 0.0f; return; }
   *cx = (sx / m) * mw;
   *cy = (sy / m) * mh;          // raster rows (top-left origin)
-  *diag_px = sqrtf((x1 - x0) * mw * (x1 - x0) * mw + (y1 - y0) * mh * (y1 - y0) * mh);
+  const float bbox_w = (x1 - x0) * mw;
+  const float bbox_h = (y1 - y0) * mh;
+  *diag_px = sqrtf(bbox_w * bbox_w + bbox_h * bbox_h);
   *height = y1 - y0;
+  *short_px = MIN(bbox_w, bbox_h);
 }
 
 // splat one landmark region. radius adapts to the region's own size
@@ -815,9 +862,15 @@ static void _region_stats(JsonArray *arr, const int mw, const int mh, float *cx,
 static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mask,
                           const gboolean is_eye, const float face_diag)
 {
-  float cx, cy, diag, hh;
-  _region_stats(arr, mw, mh, &cx, &cy, &diag, &hh);
-  const float r = MAX(3.0f, 0.55f * diag);
+  float cx, cy, diag, hh, shortp;
+  _region_stats(arr, mw, mh, &cx, &cy, &diag, &hh, &shortp);
+  // radius from the SHORT side of the landmark's box, not its diagonal.
+  // an eyebrow is 58 px wide but 25 px tall, so 0.55*diag gave it a 35 px
+  // disc for a 12 px-thick line: the six landmark regions then summed to
+  // 58% of the face box before any overlap, and protect saturated the face
+  // (measured excl 0.91 mean inside it, sliders dead). the short side is
+  // the line's own thickness, which is what the disc has to cover.
+  const float r = MAX(3.0f, 0.80f * MAX(shortp, 0.25f * diag));
   _region_to_mask(arr, mw, mh, mask, r);
   if(is_eye && diag > 0.0f)
   {
@@ -832,15 +885,28 @@ static void _splat_region(JsonArray *arr, const int mw, const int mh, float *mas
     // the protection ended roughly where the boost began, and small
     // faces lost the overlap entirely.
     //
-    // Size it from the face contour instead: 0.30 of the face diagonal
-    // is about an eye socket plus its surround, which holds the lid, the
-    // lashes, the upper cheek and the inner corner where the nose meets
-    // the eye -- the three places the user pointed at. It scales with
-    // the subject rather than with the frame. The floor keeps a tiny eye
-    // from collapsing the halo to nothing, and the eye-relative term
-    // keeps a large eye from getting a proportionally small halo.
+    // Size it from the face contour so it scales with the subject rather
+    // than the frame. The coefficient is bounded by ANATOMY, not taste:
+    // two discs of 0.30*face_diag cover 118% of a normal face box, so at
+    // that size the protection has no face left to act on -- measured on a
+    // full-body portrait: excl 0.91 mean inside the face box, both repair
+    // sliders and the smoothing slider effectively off. 0.16 puts the two
+    // discs at ~34% of the face (overlap included), which still holds the
+    // lid, the lashes and the inner corner the earlier round was about,
+    // while leaving the cheeks, the forehead and the chin free.
+    //
+    // The eye-relative term keeps a large eye from getting a
+    // proportionally small halo; the floor keeps a tiny one from
+    // collapsing to nothing.
+    //
+    // The eye term used to be 1.45*diag, which on an ordinary eye (diag 35
+    // raster px) is a 51 px disc -- wider than the eye box itself and wide
+    // enough to cover the whole cheek apple, the one region a portrait
+    // retouch is for. It dominated the face-relative term through MAX, so
+    // tuning that term had no effect at all. 0.85 reaches the socket rim
+    // plus the lashes and stops there.
     {
-      const float halo = MAX(MAX(1.45f * diag, 0.30f * face_diag), 0.012f * (float)mw);
+      const float halo = MAX(MAX(0.85f * diag, 0.16f * face_diag), 0.012f * (float)mw);
       _splat_disc(mask, mw, mh, cx, cy, halo);
       // brow / lash band above the eye, same scale
       _splat_disc(mask, mw, mh, cx, cy - 0.55f * hh * mh, 0.85f * halo);
@@ -870,11 +936,13 @@ static void _dump_pgm(const char *dir, const int32_t imgid, const char *tag,
 
 
 int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
-                                 float **boost, int32_t *bw, int32_t *bh)
+                                 float **boost, int32_t *bw, int32_t *bh,
+                                 float **hard)
 {
   *mask = NULL;
   *mw = 0;
   *mh = 0;
+  if(hard) *hard = NULL;
   if(boost) *boost = NULL;
   if(bw) *bw = 0;
   if(bh) *bh = 0;
@@ -899,19 +967,29 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   JsonNode *root = json_parser_get_root(parser);
   const int img_w = json_object_get_int_member(json_node_get_object(root), "width");
   const int img_h = json_object_get_int_member(json_node_get_object(root), "height");
-  const int emw = DT_VISION_EXCL_WIDTH;
+  const int emw = _excl_width_for(root, img_w);
   const int emh = img_w > 0 ? MAX(8, (int)((int64_t)emw * img_h / img_w)) : 288;
 
   float *m = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *face = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *face_core = (float *)calloc((size_t)emw * emh, sizeof(float));
   float *boostm = (float *)calloc((size_t)emw * emh, sizeof(float));
-  if(!m || !face || !face_core || !boostm)
+  // snapshot of the landmark/semantic protection, taken before the face
+  // oval is folded in, so the boost band can tell "a real feature protects
+  // this pixel" from "the oval protects everything outside the face"
+  float *lmk_prot = (float *)calloc((size_t)emw * emh, sizeof(float));
+  // the slider-independent half of the protection: outside the face oval
+  // plus the strand ring, filled in when the oval is folded in
+  float *hprot = hard ? (float *)calloc((size_t)emw * emh, sizeof(float)) : NULL;
+  gboolean have_boost_src = FALSE;
+  if(!m || !face || !face_core || !boostm || !lmk_prot || (hard && !hprot))
   {
     free(m);
     free(face);
     free(face_core);
     free(boostm);
+    free(lmk_prot);
+    free(hprot);
     g_object_unref(parser);
     dt_vision_result_free(r);
     return DT_VISION_ERROR;
@@ -935,8 +1013,14 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   gboolean have_face = FALSE;
   if(faces)
   {
-    static const gchar *regions[] = { "leftEye",    "rightEye",  "leftEyebrow",
-                                      "rightEyebrow", "outerLips", "innerLips" };
+    // eyes and brows, plus the lips as a rim-only guard (see below). the NOSE
+    // is left to the smoothing: its disc was eating the nose sides and the
+    // cheek apple. the eyes keep theirs because the lash line and the socket
+    // rim read as structure the guided band would otherwise smear; the brows
+    // keep theirs for the same reason, the hairs there are hard edges that
+    // halo when smoothed.
+    static const gchar *regions[] = { "leftEye", "rightEye", "leftEyebrow",
+                                      "rightEyebrow" };
     const guint nf = json_array_get_length(faces);
     for(guint f = 0; f < nf; f++)
     {
@@ -951,11 +1035,65 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
       if(contour && json_array_get_length(contour) >= 3)
       {
         _fill_polygon(contour, emw, emh, face);
+        // Vision's faceContour has only 17 points and does not trace a closed
+        // face: on the test portrait the rasterised fill covered 4.96% of the
+        // raster where the face box alone is 6.5%, leaving a 40 px slot down
+        // the centre. Everything in that slot -- the nose and the skin below
+        // it -- read as "outside the face" and was protected by the geometric
+        // half at any slider setting. Horizontal closing at 0.06 and 0.12 of
+        // the face diagonal did not change the filled count at all, so the
+        // gap is a property of the contour rather than a narrow notch.
+        //
+        // Fill the box as an ellipse as well and take the union. The contour
+        // still decides the outline where it is correct; the ellipse only
+        // guarantees that the interior has no holes, and it deliberately does
+        // not reach past the contour's own bounding box, so the cheeks are not
+        // enlarged.
+        {
+          float fcx, fcy, fdiag, fhh, fshort;
+          _region_stats(contour, emw, emh, &fcx, &fcy, &fdiag, &fhh, &fshort);
+          float bx0 = 1e9f, bx1 = -1e9f, by0 = 1e9f, by1 = -1e9f;
+          const guint cn = json_array_get_length(contour);
+          for(guint i = 0; i < cn; i++)
+          {
+            JsonArray *p = json_array_get_array_element(contour, i);
+            if(!p) continue;
+            const float px = json_array_get_double_element(p, 0) * emw;
+            const float py = json_array_get_double_element(p, 1) * emh;
+            bx0 = MIN(bx0, px); bx1 = MAX(bx1, px);
+            by0 = MIN(by0, py); by1 = MAX(by1, py);
+          }
+          if(bx1 > bx0 && by1 > by0)
+          {
+            const float rx = 0.5f * (bx1 - bx0);
+            const float ry = 0.5f * (by1 - by0);
+            const float mx = 0.5f * (bx0 + bx1);
+            const float my = 0.5f * (by0 + by1);
+            const int ex0 = MAX(0, (int)bx0), ex1 = MIN(emw - 1, (int)bx1);
+            const int ey0 = MAX(0, (int)by0), ey1 = MIN(emh - 1, (int)by1);
+            for(int y = ey0; y <= ey1; y++)
+              for(int x = ex0; x <= ex1; x++)
+              {
+                const float u = (x + 0.5f - mx) / MAX(1.0f, rx);
+                const float v = (y + 0.5f - my) / MAX(1.0f, ry);
+                if(u * u + v * v <= 1.0f && face[(size_t)y * emw + x] < 1.0f)
+                  face[(size_t)y * emw + x] = 1.0f;
+              }
+          }
+        }
         // keep the pre-dilation fill: the rim ring below protects only
         // the band around the oval, not the oval itself
         memcpy(face_core, face, (size_t)emw * emh * sizeof(float));
-        float fcx, fcy, fdiag, fhh;
-        _region_stats(contour, emw, emh, &fcx, &fcy, &fdiag, &fhh);
+        if(g_getenv("DT_RINGDBG"))
+        {
+          size_t nfilled = 0;
+          for(size_t kk = 0; kk < (size_t)emw * emh; kk++) if(face_core[kk] > 0.5f) nfilled++;
+          dt_print(DT_DEBUG_ALWAYS, "[ringdbg] face_core covers %zu px = %.2f%% of %dx%d, contour pts=%d\n",
+                   nfilled, 100.0 * (double)nfilled / (double)((size_t)emw * emh), emw, emh,
+                   (int)json_array_get_length(contour));
+        }
+        float fcx, fcy, fdiag, fhh, fshort;
+        _region_stats(contour, emw, emh, &fcx, &fcy, &fdiag, &fhh, &fshort);
         fdiag_eye = fdiag;
         const float dil = MAX(3.0f, 0.10f * fdiag);
         const guint n = json_array_get_length(contour);
@@ -973,10 +1111,150 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
       {
         JsonArray *pts = json_object_get_array_member(regs, regions[ri]);
         if(pts)
+        {
           _splat_region(pts, emw, emh, m,
                         strcmp(regions[ri], "leftEye") == 0
                           || strcmp(regions[ri], "rightEye") == 0,
                         fdiag_eye);
+          // the eyes and brows belong to the slider-independent half too:
+          // they are anatomy, not a preference, and with protect defaulting
+          // to 0 an instance would otherwise smooth straight across them
+          if(hprot)
+            _splat_region(pts, emw, emh, hprot,
+                          strcmp(regions[ri], "leftEye") == 0
+                            || strcmp(regions[ri], "rightEye") == 0,
+                          fdiag_eye);
+        }
+      }
+      // aegyo-sal (卧蚕): the muscle ridge directly under the lower lid. It
+      // reads as texture and the module smooths it flat, which makes the eye
+      // look smaller -- reported with a markup of the band. Protected as a
+      // bar under each eye, from the lid down about a third of the eye box,
+      // and no wider than the eye itself so the cheek apple stays free.
+      //
+      // lips: only the RIM. smoothing the lips themselves is wanted, but the
+      // band just above the upper lip and just below the lower lip is skin
+      // that defines the mouth shape, and it was being flattened into the
+      // surrounding cheek.
+      {
+        static const gchar *eye_regions[] = { "leftEye", "rightEye" };
+        for(guint ei = 0; ei < G_N_ELEMENTS(eye_regions); ei++)
+        {
+          JsonArray *e = json_object_get_array_member(regs, eye_regions[ei]);
+          if(!e || json_array_get_length(e) < 3) continue;
+          float ex0 = 1e9f, ex1 = -1e9f, ey1 = -1e9f, ey0 = 1e9f;
+          const guint en = json_array_get_length(e);
+          for(guint i = 0; i < en; i++)
+          {
+            JsonArray *q = json_array_get_array_element(e, i);
+            if(!q) continue;
+            const float qx = json_array_get_double_element(q, 0);
+            const float qy = json_array_get_double_element(q, 1);
+            ex0 = MIN(ex0, qx); ex1 = MAX(ex1, qx);
+            ey0 = MIN(ey0, qy); ey1 = MAX(ey1, qy);
+          }
+          if(ex1 <= ex0 || ey1 <= ey0) continue;
+          const float eye_h = ey1 - ey0;
+          // the ridge sits just below the lid; height is a third of the eye
+          // box and the width is the eye box itself
+          const int bx0 = MAX(0, (int)(ex0 * emw));
+          const int bx1 = MIN(emw - 1, (int)(ex1 * emw));
+          const int by0 = MAX(0, (int)((ey1 + 0.15f * eye_h) * emh));
+          const int by1 = MIN(emh - 1, (int)((ey1 + 0.85f * eye_h) * emh));
+          for(int y = by0; y <= by1; y++)
+            for(int x = bx0; x <= bx1; x++)
+            {
+              // Taper on BOTH axes. Tapering only in x left a flat plateau
+              // across the middle half of the band (`min(t,1-t)*4` saturates
+              // at 1 from 0.25 to 0.75) with hard vertical sides, and the
+              // band spans the whole eye box vertically with no falloff at
+              // all -- together that read as a drawn rectangle in the
+              // protection map, reported as an artifact. A cosine lobe
+              // instead gives a soft ellipse with no straight edge.
+              const float tx = (x - bx0 + 0.5f) / (float)MAX(1, bx1 - bx0 + 1);
+              const float ty = (y - by0 + 0.5f) / (float)MAX(1, by1 - by0 + 1);
+              const float ux = 2.0f * tx - 1.0f;
+              const float uy = 2.0f * ty - 1.0f;
+              const float rad = sqrtf(ux * ux + uy * uy);
+              const float a = rad >= 1.0f ? 0.0f
+                                         : 0.5f * (1.0f + cosf((float)M_PI * rad));
+              const float v = 0.75f * a;
+              if(v > m[(size_t)y * emw + x]) m[(size_t)y * emw + x] = v;
+              // also into the slider-independent half: the aegyo-sal ridge
+              // and the lip rim must stay protected even with "face feature
+              // protect" at 0, which is now the module default. leaving them
+              // in the slider half meant a fresh instance had protect 0 and
+              // flattened both -- the report that came with the markup.
+              if(hprot && v > hprot[(size_t)y * emw + x])
+                hprot[(size_t)y * emw + x] = v;
+            }
+        }
+        // lip rim: a band hugging the outside of the outer lip contour
+        JsonArray *lips = json_object_get_array_member(regs, "outerLips");
+        if(lips && json_array_get_length(lips) >= 3)
+        {
+          float lx0 = 1e9f, lx1 = -1e9f, ly0 = 1e9f, ly1 = -1e9f;
+          const guint ln = json_array_get_length(lips);
+          for(guint i = 0; i < ln; i++)
+          {
+            JsonArray *q = json_array_get_array_element(lips, i);
+            if(!q) continue;
+            const float qx = json_array_get_double_element(q, 0);
+            const float qy = json_array_get_double_element(q, 1);
+            lx0 = MIN(lx0, qx); lx1 = MAX(lx1, qx);
+            ly0 = MIN(ly0, qy); ly1 = MAX(ly1, qy);
+          }
+          if(lx1 > lx0 && ly1 > ly0)
+          {
+            const float lip_h = ly1 - ly0;
+            const float rim = MAX(2.0f, 0.45f * lip_h);   // raster px
+            _region_to_mask(lips, emw, emh, m, rim);
+            if(hprot) _region_to_mask(lips, emw, emh, hprot, rim);
+            // the guard above and below the contour is 1.5 of the lip's own
+            // HEIGHT, not a share of the frame. The first version used 0.075
+            // of the frame, which on a close-up is 68 raster px: it reached
+            // from under the nose to past the chin and protected the whole
+            // centre of the face (measured 83% of the nose area protected).
+            // 0.75 of the lip height was then too tight and left the skin
+            // above the upper lip bare, so the band is set to 1.5 lip heights
+            // -- 40 raster px here, which covers the philtrum and the chin
+            // crease without touching the nose.
+            // `lip_h` is already normalized, so `reach` stays normalized too:
+            // dividing by emh here shrank the band to 4.9e-5 of the frame,
+            // i.e. zero rows, which is why the skin above the upper lip came
+            // back unprotected after the first correction.
+            //
+            // Asymmetric on purpose: upwards the philtrum is about one lip
+            // height before the nose base, so 0.9 stops there (1.5 reached
+            // 43% into the nose area), while below the lower lip the chin
+            // crease needs the full 1.5.
+            const float up_reach = 0.9f * lip_h;
+            const float dn_reach = 1.5f * lip_h;
+            const int bx0 = MAX(0, (int)(lx0 * emw));
+            const int bx1 = MIN(emw - 1, (int)(lx1 * emw));
+            const int by0 = MAX(0, (int)((ly0 - up_reach) * emh));
+            const int by1 = MIN(emh - 1, (int)((ly1 + dn_reach) * emh));
+            for(int y = by0; y <= by1; y++)
+              for(int x = bx0; x <= bx1; x++)
+              {
+                // same soft ellipse as the aegyo-sal band above: the x-only
+                // linear taper plateaued across the middle and left the
+                // guard's sides straight, which read as a box around the
+                // mouth in the protection map
+                const float tx = (x - bx0 + 0.5f) / (float)MAX(1, bx1 - bx0 + 1);
+                const float ty = (y - by0 + 0.5f) / (float)MAX(1, by1 - by0 + 1);
+                const float ux = 2.0f * tx - 1.0f;
+                const float uy = 2.0f * ty - 1.0f;
+                const float rad = sqrtf(ux * ux + uy * uy);
+                const float a = rad >= 1.0f ? 0.0f
+                                           : 0.5f * (1.0f + cosf((float)M_PI * rad));
+                const float v = 0.75f * a;
+                if(v > m[(size_t)y * emw + x]) m[(size_t)y * emw + x] = v;
+                if(hprot && v > hprot[(size_t)y * emw + x])
+                  hprot[(size_t)y * emw + x] = v;
+              }
+          }
+        }
       }
       // under-eye / nasolabial BOOST bands (Ali's mask2, inverted): the
       // attenuation runs STRONGER there, not weaker -- infraorbital and
@@ -1000,10 +1278,19 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
             ey1 = MAX(ey1, qy);
           }
           if(ex1 <= ex0) continue;
-          const int bx0 = MAX(0, (int)((ex0 - 0.008f) * emw));
-          const int bx1 = MIN(emw - 1, (int)((ex1 + 0.008f) * emw));
-          const int by0 = MAX(0, (int)((ey1 + 0.004f) * emh));
-          const int by1 = MIN(emh - 1, (int)((ey1 + 0.038f) * emh));
+          // the band runs from just under the eye contour down across the
+          // cheek apple. its depth used to be 0.038 of the FRAME height,
+          // which on a full-body portrait is 76 frame pixels against a
+          // 130-pixel-tall face -- the band collapsed to a single raster row
+          // and the cheek apple, the one area the boost exists for, stayed
+          // fully protected. Size it from the face instead: 0.30 of the face
+          // diagonal reaches from the lower lid to the mouth corner.
+          const float band_d
+              = (fdiag_eye > 0.0f) ? 0.30f * fdiag_eye : 0.038f * (float)emh;
+          const int bx0 = MAX(0, (int)((ex0 - 0.02f) * emw));
+          const int bx1 = MIN(emw - 1, (int)((ex1 + 0.02f) * emw));
+          const int by0 = MAX(0, (int)(ey1 * emh));
+          const int by1 = MIN(emh - 1, (int)(ey1 * emh + band_d));
           for(int y = by0; y <= by1; y++)
             for(int x = bx0; x <= bx1; x++)
               boostm[(size_t)y * emw + x] = 0.7f;
@@ -1082,15 +1369,11 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
       }
     }
   }
-  // protection outranks the boost band. The under-eye band reaches
-  // 0.038 of the frame height below the eye contour, and without this
-  // it re-opened exactly the skin the eye halo above protects (measured:
-  // the halo edge and the band edge landed within one pixel of each
-  // other on a 0.15 frame-height face). A pixel is either protected or
-  // boosted, never both.
-  for(size_t k = 0; k < (size_t)emw * emh; k++)
-    if(m[k] > 0.5f) boostm[k] = 0.0f;
-
+  // snapshot the landmark protection before the face oval is folded in:
+  // beyond this point m[k] is 1.0 almost everywhere outside the face, which
+  // would clear the whole boost band
+  memcpy(lmk_prot, m, (size_t)emw * emh * sizeof(float));
+  have_boost_src = TRUE;
   if(have_face)
   {
     // The smoothing domain is the FACE, not the person. An earlier round
@@ -1107,8 +1390,35 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
       const float ring = face[k] - face_core[k];
       const float outside = 1.0f - CLAMPF(face[k], 0.0f, 1.0f);
       const float prot = MAX(ring, outside);
+      if(g_getenv("DT_RINGDBG") && (k % 4097) == 0)
+      {
+        const int px = (int)(k % (size_t)emw), py = (int)(k / (size_t)emw);
+        dt_print(DT_DEBUG_ALWAYS, "[ringdbg] (%d,%d) face=%.3f core=%.3f ring=%.3f out=%.3f\n",
+                 px, py, face[k], face_core[k], ring, outside);
+      }
       if(prot > m[k]) m[k] = prot;
+      // the same value, kept apart: this half of the protection is
+      // geometric (outside the face, plus the hairline/jaw strand ring) and
+      // must apply whatever the protect slider says. max(), not assign: the
+      // aegyo-sal ridge and the lip rim already wrote into this raster and
+      // an assignment here would erase them.
+      if(hprot && prot > hprot[k]) hprot[k] = prot;
     }
+  }
+  // protection outranks the boost band, but only the protection that
+  // means something. This ran BEFORE the face oval above, so the oval's
+  // protect then landed on top of the boost and zeroed it in the same
+  // pass -- the cheek apple, which is where the boost exists, ended up
+  // fully protected (measured excl 1.00 the whole way down from the lower
+  // lid to the mouth corner). Now the boost survives inside the face and
+  // is only cleared where a landmark, the strand ring or a semantic
+  // non-skin class genuinely protects: those are the values that reach
+  // 0.5 before the oval is applied, so re-test against a snapshot of the
+  // landmark protection rather than against the finished map.
+  if(have_boost_src)
+  {
+    for(size_t k = 0; k < (size_t)emw * emh; k++)
+      if(lmk_prot[k] > 0.5f) boostm[k] = 0.0f;
   }
   if(r->subject_mask && r->subject_w > 1 && r->subject_h > 1)
   {
@@ -1205,8 +1515,29 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
               const int px = MIN(cmw - 1, (int)(x * scale_x));
               const int py = MIN(cmh - 1, (int)(y * scale_y));
               const float cls = cmap[py * cmw + px];
-              // class 1 skin, 2 nose, 16 neck: legal domain (leave 0)
-              if(cls == 1.0f || cls == 2.0f || cls == 16.0f) continue;
+              // CelebAMask-HQ ids: 0 background, 1 skin, 2/3 brows, 4/5 eyes,
+              // 6 glasses, 7/8 ears, 9/10 earrings, 11 nose, 12 mouth,
+              // 13 upper lip, 14 lower lip, 15 neck, 16 necklace,
+              // 17 cloth, 18 hair.
+              //
+              // the comment here used to read "class 1 skin, 2 nose, 16 neck"
+              // -- 2 is a BROW, not the nose. that mislabel is why the nose
+              // and both lips came back protected: their real ids (11, 13, 14)
+              // fell through to the "not skin" branch and were written into
+              // the mask at full strength, so the smoothing never reached the
+              // nose or the mouth area at all.
+              //
+              // skin, nose, mouth interior and neck are legal to smooth. brows
+              // and eyes stay protected, which is what the user asked for
+              // ("protect the eyes and the brows, nothing else").
+              //
+              // earrings and ear ids (7-10) are NOT protected: on a close-up
+              // the parser puts id 10 (right earring) across the NOSE BRIDGE
+              // -- measured: 229 of 588 samples in the nose box came back as
+              // class 10 against 353 skin. they are tiny objects that only
+              // exist at the frame edge, so protecting them costs nothing
+              // there and cost the whole nose here.
+              if(cls == 1.0f || (cls >= 7.0f && cls <= 15.0f)) continue;
               r->skin_mask[(size_t)gy * tw + gx] = 1.0f;
             }
         }
@@ -1242,6 +1573,7 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   }
   free(face);
   free(face_core);
+  free(lmk_prot);
   // the analyzer's own cache never sees this map (it was produced after
   // dt_vision_analyze returned), so write it here or the parser reruns
   // on every restart
@@ -1285,6 +1617,7 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
     {
       g_mkdir_with_parents(dumpdir, 0755);
       _dump_pgm(dumpdir, imgid, "excl", m, emw, emh);
+      if(hprot) _dump_pgm(dumpdir, imgid, "hard", hprot, emw, emh);
       _dump_pgm(dumpdir, imgid, "boost", boostm, emw, emh);
       float *dm = NULL, *rf = NULL, *cd = NULL;
       int32_t dw = 0, dh = 0, rw = 0, rh = 0, cw = 0, ch = 0;
@@ -1304,6 +1637,7 @@ int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32
   *mask = m;
   *mw = emw;
   *mh = emh;
+  if(hard) *hard = hprot;
   return DT_VISION_OK;
 }
 
@@ -1338,7 +1672,7 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
   JsonNode *root = json_parser_get_root(parser);
   const int jw = json_object_get_int_member(json_node_get_object(root), "width");
   const int jh = json_object_get_int_member(json_node_get_object(root), "height");
-  const int emw = DT_VISION_EXCL_WIDTH;
+  const int emw = _excl_width_for(root, jw);
   const int emh = jw > 0 ? MAX(8, (int)((int64_t)emw * jh / jw)) : 288;
   // thumb<->frame mapping: the analyzer runs on the embedded thumbnail,
   // whose aspect can differ from the raw (measured: 16:9 thumb vs 3:2
@@ -1605,7 +1939,29 @@ int dt_vision_get_repair_domain(int32_t imgid, float **mask, int32_t *mw, int32_
           const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
           const float fill = (float)recn / (float)(bw * bh);
           const float aspect = (float)MAX(bw, bh) / (float)MAX(1, MIN(bw, bh));
-          if(!(recn <= cap && !open && inside && fill >= 0.40f && aspect <= 3.0f))
+          // a lesion must sit WELL inside the skin, not on its border. a
+          // wisp of hair crossing the cheek is skin-adjacent: the parser
+          // labels the gap between strands as skin at 512 px, so the blob
+          // passes the size, fill and aspect tests, but its neighbourhood
+          // touches the outside. repairing there smears the strand into the
+          // cheek (reported as "blemish makes loose hair look unnatural").
+          // require a ring of `edge_guard` cells around the bounding box to
+          // be inside as well.
+          gboolean border = FALSE;
+          if(!open && inside)
+          {
+            const int g = 3;
+            const int gx0 = MAX(0, x0 - g), gx1 = MIN(emw - 1, x1 + g);
+            const int gy0 = MAX(0, y0 - g), gy1 = MIN(emh - 1, y1 + g);
+            for(int gy = gy0; gy <= gy1 && !border; gy++)
+              for(int gx = gx0; gx <= gx1; gx++)
+              {
+                if(gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1) continue;
+                if(!(e[(size_t)gy * emw + gx] > 0.5f)) { border = TRUE; break; }
+              }
+          }
+          if(!(recn <= cap && !open && inside && !border && fill >= 0.40f
+               && aspect <= 3.0f))
             for(int i = 0; i < recn; i++)
             {
               const int k = rec[i];

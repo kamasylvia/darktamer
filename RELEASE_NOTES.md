@@ -116,12 +116,20 @@ changes (where available).
 
 - New module skin smooth: frequency-separation skin smoothing that
   softens small-amplitude skin texture while keeping pores, hair and
-  contours, with automatic detection and repair of isolated blemishes
-  filled from the surrounding skin. A skin-tone gate keeps the
-  smoothing off non-skin areas (walls, wood, foliage) by default, and
-  standard masking applies on top. Five controls (radius, strength,
-  detail preserve, blemish repair, skin tone gate). The CPU path runs
-  a Rust math core, with an OpenCL path on GPUs.
+  contours, with automatic blemish and spot repair filled by seamless
+  cloning from nearby skin. The domain comes from Apple's Vision face
+  landmarks and a semantic face parser: the face oval smooths, hair,
+  cloth and background stay untouched, the eyes, brows, the ridge under
+  each lower lid and a rim around the lips are protected, and the nose
+  and the lips themselves are smoothed. Ten controls, with radius,
+  detail, skin gate, feature protection and edge preserve folded under
+  "advanced". Runs on a Rust math core on the CPU.
+
+- The same face and skin recognition is available as a mask element: a
+  face icon in every module's mask panel adds a skin domain, so a module
+  with no skin smooth instance in its history can still be scoped to the
+  face's skin. It needs no model download and no drawing: the element
+  stores no pixels and recomputes the domain when the mask renders.
 
 - A new masks panel replaces the separate drawn, parametric, raster
   and combined mask modes, and the mask manager. A module's mask is

@@ -763,7 +763,7 @@ pub fn skinsmooth_process(
 ) {
     skinsmooth_process_full(inp, out, iw, ih, ox, oy, width, height, radius,
                             strength, detail, blemish, skingate, protect,
-                            excl, excl_w, excl_h, boost, domain, domain_w, domain_h,
+                            excl, excl_w, excl_h, None, boost, domain, domain_w, domain_h,
                             rdomain, None, 0, 0, gscale, edge_eps, texture, spot,
                             face_diag, roi_x, roi_y, full_w, full_h, false)
 }
@@ -789,6 +789,12 @@ pub fn skinsmooth_process_full(
     excl: Option<&[f32]>,
     excl_w: usize,
     excl_h: usize,
+    // the slider-independent half of `excl`: outside the face oval plus the
+    // strand ring, applied at full strength whatever `protect` says. without
+    // it, protect 0 also switched off the geometric protection and the module
+    // smoothed walls, hair and fabric (measured 38.5% of the pixels outside
+    // the face box changing).
+    excl_hard: Option<&[f32]>,
     boost: Option<&[f32]>,
     domain: Option<&[f32]>,
     domain_w: usize,
@@ -1188,17 +1194,25 @@ pub fn skinsmooth_process_full(
     // A box mean over a window far smaller than the tiling overlap gives
     // the same value everywhere the whole-image run and a tile run agree,
     // because every read lands in the overlap margin. The window is fixed
-    // at 31 px: big enough to average out single strands, small enough to
-    // stay deep inside the 144 px margin.
+    // at 31 px at full scale: big enough to average out single strands,
+    // small enough to stay deep inside the 144 px margin.
+    //
+    // It has to shrink with the preview scale, though. 31 ROI pixels cover
+    // 31 frame pixels at 100% zoom but 107 at 29%, so the same window reads
+    // a much coarser "ordinary skin here" reference and struct_allow gates
+    // differently from one zoom to the next -- the "different result at 85%
+    // and at 100%" report. gscale keeps that window a constant physical
+    // size.
     let gm_ref_local = {
         // the naive 31x31 double loop this replaced cost O(31^2) per pixel;
         // the same shrinking-window mean through the shared kernel
         let mut m = gmag.clone();
-        box_mean_1ch(&mut m, iw, ih, 15);
+        let gw = ((15.0 * gscale).round() as usize).max(1);
+        box_mean_1ch(&mut m, iw, ih, gw);
         m
     };
 
-    let t = t_of(detail, gscale);
+    let t = t_of(detail);
     let w = 0.25f32;
     let str = strength / 100.0;
     let beta = (texture / 100.0).clamp(0.0, 1.0);
@@ -1244,6 +1258,19 @@ pub fn skinsmooth_process_full(
                 } else {
                     1.0
                 };
+                // two halves, with different authority. `hard` is geometry
+                // (outside the face oval, strand ring) and applies at full
+                // strength always; `excl` is the landmark discs and scales
+                // with the protect slider. folding them into one raster meant
+                // protect 0 also switched off the geometric half and the
+                // module then smoothed walls and hair.
+                let hardv = if let Some(h) = excl_hard {
+                    sample_excl(h, excl_w, excl_h,
+                                roi_x as f32 + sx as f32 + 0.5, roi_y as f32 + sy as f32 + 0.5,
+                                full_w as f32, full_h as f32)
+                } else {
+                    0.0
+                };
                 let exclv = if use_excl {
                     sample_excl(excl.unwrap(), excl_w, excl_h,
                                 roi_x as f32 + sx as f32 + 0.5, roi_y as f32 + sy as f32 + 0.5,
@@ -1275,7 +1302,7 @@ pub fn skinsmooth_process_full(
                     }
                 }
                 let keep = str * g * allow * struct_allow * (1.0 - pr * exclv)
-                    * (1.0 - 0.6 * boostv);
+                    * (1.0 - hardv) * (1.0 - 0.6 * boostv);
                 // texture restore (the USM insight in bounded form): add a
                 // fraction of the skin-gated high band back on top of the
                 // attenuation, so strongly smoothed skin keeps its pore
@@ -1286,7 +1313,9 @@ pub fn skinsmooth_process_full(
                 // would otherwise bleed face chroma into protected fabric
                 // across the border (the tulle residue measured right after
                 // the chroma split landed)
-                let prot = (pr * exclv).clamp(0.0, 1.0);
+                // verbatim writeback covers both halves: the landmark discs
+                // at the slider's strength, and the geometric half at full
+                let prot = (hardv.max(pr * exclv)).clamp(0.0, 1.0);
                 let o = &mut band[r * width * 4 + x * 4..r * width * 4 + x * 4 + 4];
                 let lo = &low[4 * k..4 * k + 3];
                 let hi = [lin[4 * k] - lo[0], lin[4 * k + 1] - lo[1], lin[4 * k + 2] - lo[2]];
@@ -1325,7 +1354,7 @@ pub fn skinsmooth_process_full(
     });
 }
 
-fn t_of(detail: f32, gscale: f32) -> f32 {
+fn t_of(detail: f32) -> f32 {
     // detail threshold in LOG2 domain. MEASURED on a real photo: the
     // high band's magnitude runs 0.5-1.5 across ordinary skin texture
     // and above that at hair/fabric edges. The previous constants (0.06
@@ -1334,8 +1363,13 @@ fn t_of(detail: f32, gscale: f32) -> f32 {
     // nothing at any strength -- the "strength has no effect" report.
     // Now: detail 0 -> 1.60 (smooth everything below the edge range),
     // detail 100 -> 1.95 (still smooth, slightly more selective).
-    let gs = gscale.clamp(0.02, 1.5);
-    (1.60 + (detail / 100.0) * 0.35) * gs
+    //
+    // Deliberately takes no preview scale. `mag` is a contrast in log2 and
+    // does not shrink when the image is resampled for a preview, so scaling
+    // this threshold with the zoom made the module more aggressive the
+    // further out the user zoomed. A gscale parameter sat here for that
+    // reason and is gone rather than ignored, so nobody re-introduces it.
+    (1.60 + (detail / 100.0) * 0.35)
 }
 
 // bilinear sample of the TOP-left normalized exclusion mask at the FULL-image
@@ -2856,6 +2890,7 @@ pub extern "C" fn dt_math_skinsmooth_process(
     excl: *const f32,
     excl_w: i32,
     excl_h: i32,
+    excl_hard: *const f32,
     boost: *const f32,
     domain: *const f32,
     domain_w: i32,
@@ -2886,6 +2921,13 @@ pub extern "C" fn dt_math_skinsmooth_process(
     } else {
         Some(unsafe {
             std::slice::from_raw_parts(excl, (excl_w as usize) * (excl_h as usize))
+        })
+    };
+    let excl_hard_ref = if excl_hard.is_null() || excl_w <= 1 || excl_h <= 1 {
+        None
+    } else {
+        Some(unsafe {
+            std::slice::from_raw_parts(excl_hard, (excl_w as usize) * (excl_h as usize))
         })
     };
     let boost_ref = if boost.is_null() || excl_w <= 1 || excl_h <= 1 {
@@ -2934,6 +2976,7 @@ pub extern "C" fn dt_math_skinsmooth_process(
         excl_ref,
         excl_w as usize,
         excl_h as usize,
+        excl_hard_ref,
         boost_ref,
         domain_ref,
         domain_w as usize,
@@ -3514,6 +3557,83 @@ mod tests {
     }
 
     #[test]
+    /// The detail threshold must not shrink with the preview zoom.
+    ///
+    /// `t` is compared against `mag`, which is |lin - low| in log2 -- a
+    /// contrast, not a spatial width. Resampling an image for a preview does
+    /// not make its pores lower-contrast in log2 terms, so a `t` that follows
+    /// gscale makes the module progressively more aggressive as the preview
+    /// shrinks. Measured on a real photo: the same texture at 100 / 85 / 57%
+    /// keeps 40.8 / 40.8 / 40.3% of its pixels moving, while the threshold
+    /// used to run 1.845 / 1.568 / 1.051 over those zooms.
+    ///
+    /// This only checks the function. An end-to-end test is not practical
+    /// here: `atten_window` sits far above any synthetic high band this
+    /// module sees, so a texture strong enough to be gated by `t` would have
+    /// to be unlike skin. The behaviour is verified by rendering the same
+    /// image at several sizes and comparing the moved-pixel fraction.
+    #[test]
+    fn detail_threshold_does_not_follow_the_preview_scale() {
+        let full = t_of(70.0);
+        // t_of has no scale parameter at all any more; the assertion is that
+        // the constant it produces matches the full-scale expectation, which
+        // fails the day someone reintroduces a gscale factor.
+        assert!((full - 1.845).abs() < 1e-3,
+                "detail threshold at detail 70 is {full:.4}, expected 1.845 (detail no longer maps to the measured band)");
+    }
+
+    /// The effect must not disappear at small previews.
+    ///
+    /// Runs the same texture at full and half grid size with the radius that
+    /// corresponds to the same physical width, and compares how far the
+    /// output moved. A factor of two either way means the zoom changed the
+    /// strength rather than the resolution.
+    #[test]
+    fn effect_is_invariant_to_preview_scale() {
+        let build = |n: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; n * n * 4];
+            let mut seed = 999u32;
+            for k in 0..n * n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let nz = ((seed >> 16) & 0xff) as f32 / 255.0 - 0.5;
+                // pore-scale texture with a soft low-frequency gradient, so
+                // the structure gate has something real to judge
+                let x = (k % n) as f32 / n as f32;
+                let base = 0.30f32 * (1.0 + 0.18 * nz) * (0.85 + 0.3 * x);
+                for c in 0..3 { v[4 * k + c] = base; }
+                v[4 * k + 3] = 1.0;
+            }
+            v
+        };
+        let run = |inp: &[f32], n: usize, radius: f32, gscale: f32| -> f64 {
+            let mut out = vec![0.0f32; n * n * 4];
+            skinsmooth_process_full(inp, &mut out, n, n, 0, 0, n, n,
+                                    radius, 100.0, 70.0, 0.0, 100.0, 0.0,
+                                    None, 0, 0, None, None, None, 0, 0, None,
+                                    None, 0, 0, gscale, 0.01, 0.0, 0.0,
+                                    n as f32, 0, 0, n, n, false);
+            let mut acc = 0.0f64;
+            for k in 0..n * n { acc += (out[4 * k] - inp[4 * k]).abs() as f64; }
+            acc / (n * n) as f64
+        };
+        let full = build(256);
+        let half = build(128);
+        // radius 6 at full scale is the same physical width as radius 3 at
+        // half scale, and gscale carries the ratio
+        let a = run(&full, 256, 6.0, 1.0);
+        let b = run(&half, 128, 3.0, 0.5);
+        let ratio = if a > 0.0 { b / a } else { 0.0 };
+        eprintln!("full-scale delta {a:.6}, half-scale delta {b:.6}, ratio {ratio:.3}");
+        assert!(a > 1e-5, "full-scale run did nothing: {a:.6}");
+        assert!(b > 1e-5, "half-scale run did nothing: {b:.6}");
+        // the two must agree within a generous band: the grids differ by a
+        // resample and radius rounds to an integer, so bit equality is not
+        // available, but a factor of two would mean the zoom changed the
+        // strength rather than the resolution
+        assert!(ratio > 0.6 && ratio < 1.6,
+                "effect changed with preview scale: full {a:.6} vs half {b:.6} (ratio {ratio:.3})");
+    }
+
     fn strength_actually_scales_the_effect() {
         // textured skin patch; measure how much the output moves from the
         // input at strength 0 / 30 / 100. monotone growth is the contract
@@ -3583,7 +3703,7 @@ mod tests {
         let mut out = vec![0.0f32; cw * ch * 4];
         skinsmooth_process_full(&sub, &mut out, tw, th, cx - x0, cy - y0, cw, ch,
                            6.0, prm.0, prm.1, prm.2, prm.3, prm.4,
-                           excl, ew, eh, None, None, 0, 0, None, crep, qw, qh,
+                           excl, ew, eh, None, None, None, 0, 0, None, crep, qw, qh,
                            gs, prm.5, prm.6, prm.7,
                            face, x0, y0, n, n, false);
         out
@@ -3603,7 +3723,7 @@ mod tests {
         let mut whole = vec![0.0f32; n * n * 4];
         skinsmooth_process_full(inp, &mut whole, n, n, 0, 0, n, n,
                            6.0, st, det, bl, sg, pt,
-                           excl, ew, eh, None, None, 0, 0, None, crep, qw, qh, gs, ee, tx, sp,
+                           excl, ew, eh, None, None, None, 0, 0, None, crep, qw, qh, gs, ee, tx, sp,
                            face, 0, 0, n, n, false);
         let half = n / 2;
         let mut tiled = vec![0.0f32; n * n * 4];

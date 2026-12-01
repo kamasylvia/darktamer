@@ -84,7 +84,7 @@ typedef struct dt_iop_skinsmooth_params_t
   float detail;          // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 70.0 $DESCRIPTION: "detail preserve"
   float blemish;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 40.0 $DESCRIPTION: "blemish repair"
   float skingate;        // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "skin tone gate"
-  float protect;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "face feature protect"
+  float protect;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "face feature protect"
   float edge;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "edge preserve"
   float texture;         // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "texture restore"
   float spot;            // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "spot removal"
@@ -121,6 +121,10 @@ typedef struct dt_iop_skinsmooth_data_t
   int32_t excl_w, excl_h;
   float *boost;
   int32_t boost_w, boost_h;
+  // the slider-independent half of excl: outside the face oval plus the
+  // strand ring. applied whatever "face feature protect" says, so turning
+  // that slider down cannot start smoothing walls, hair or fabric
+  float *excl_hard;
   int32_t excl_imgid;
   // repair domain for the blemish/spot sliders (Vision bridge), same
   // cache discipline as the mask above but fetched independently: the
@@ -163,8 +167,15 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
+  // WRITE_RASTER: this module already builds the skin domain every time it
+  // runs, so it can publish it as a raster mask for any other module instead
+  // of that being a second module with its own copy of the same geometry
+  // (a standalone skinmask iop was tried and removed: it duplicated the
+  // landmark work, could not be verified without the GUI-only advertise path,
+  // and crashed on open). Scoping an exposure edit to "raster mask:
+  // skinsmooth" now selects exactly the pixels this module considers skin.
   return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING
-         | IOP_FLAGS_ALLOW_TILING;
+         | IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_WRITE_RASTER;
 }
 
 int default_group()
@@ -592,6 +603,7 @@ void dt_math_skinsmooth_process(const float *in, float *out, int iw, int ih,
                                 float radius, float strength, float detail,
                                 float blemish, float skingate, float protect,
                                 const float *excl, int excl_w, int excl_h,
+                                const float *excl_hard,
                                 const float *boost,
                                 const float *domain, int domain_w, int domain_h,
                                 const float *domain_ref,
@@ -667,22 +679,36 @@ void process(dt_iop_module_t *self,
     d->fdiag = _face_diag_px(piece, imgid);
     d->fdiag_imgid = imgid;
   }
-  if(d->protect > 0.0f)
+  // fetch the masks whenever the module can act at all: the geometric half
+  // (excl_hard) does not depend on the protect slider, so gating the fetch
+  // on protect > 0 left it NULL at protect 0 and the smoothing ran with no
+  // face boundary whatsoever
+  // the mask is needed whenever the module smooths, when the protect slider is
+  // up, AND when another module asked for the raster -- the published domain
+  // comes from the same fetch, so gating it on the sliders alone left the
+  // raster empty for a consumer while this module sat at strength 0
+  const gboolean wants_raster = dt_iop_is_raster_mask_used(self, BLEND_RASTER_ID);
+  if(d->strength > 0.0f || d->protect > 0.0f || wants_raster)
   {
     if(d->excl_imgid != imgid)
     {
       free(d->excl);
       d->excl = NULL;
+      free(d->excl_hard);
+      d->excl_hard = NULL;
       d->excl_w = d->excl_h = 0;
       free(d->boost);
       d->boost = NULL;
       d->boost_w = d->boost_h = 0;
       // unsupported/error -> NULL mask, remembered for this image
       dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h,
-                                   &d->boost, &d->boost_w, &d->boost_h);
+                                   &d->boost, &d->boost_w, &d->boost_h,
+                                   &d->excl_hard);
       d->excl_imgid = imgid;
     }
-    if(d->protect > 0.0f && d->excl)
+    // the slider scales only the landmark half; excl_hard (outside the
+    // face + strand ring) is passed separately and always applies
+    if(d->excl)
     {
       excl = d->excl;
       ew = d->excl_w;
@@ -716,15 +742,79 @@ void process(dt_iop_module_t *self,
   }
 
 #ifdef HAVE_MATH_CORE
-  // Rust math core (GUI scale params 0..100 are normalized inside)
+  // The exclusion mask is sampled in normalized image coordinates, and the
+  // sample position is `roi_in->x + sx` -- that is, in the SCALED coordinate
+  // space of the current ROI, not in full-frame pixels. Dividing it by the
+  // full frame size therefore collapsed every sample into the top-left corner
+  // of the mask, which is background, so protect read 1.0 everywhere and the
+  // module did nothing. Measured on the darkroom preview: iw=667 with
+  // gscale=0.105, i.e. the frame occupies 6376*0.105 = 669 scaled px, while
+  // the divisor was 6376 -- a sample at sx=334 normalised to 0.05 instead of
+  // 0.5. At 100% gscale is 1.0 and the two coincide, which is why one zoom
+  // worked and the other did not.
+  //
+  // The mask is sampled at `roi_in->x + sx`, in the SCALED coordinate space of
+  // this roi, so the divisor has to be the whole image in that same space.
+  //
+  // No single pipeline field carries that. Measured on two preview pipes of
+  // the same frame: processed_width gave 861 while the tile was 861 against a
+  // 6376x9568 frame; pipe->iwidth gave 178x122 against iw 861 (pre-rotation
+  // width vs post-rotation roi); buf_in gave 6376x9568 in one pipe and
+  // 861x1293 in the other. What holds in both is buf_in's own scale: buf_in
+  // is the full image at buf_in->scale, so dividing by that scale returns to
+  // unscaled pixels, and multiplying by roi_in->scale lands in the roi's
+  // space. Checked against the log: 6376*(0.10472/1.0)=668 ~ iw 667, and
+  // 861*(0.13518/0.13518)=861 = iw.
+  const float bscale = (piece->buf_in.scale > 0.0f) ? piece->buf_in.scale : 1.0f;
+  const float rscale = (roi_in->scale > 0.0f) ? roi_in->scale : 1.0f;
+  const float to_roi = rscale / bscale;
+  const int full_w = MAX(roi_in->width, (int)lrintf((float)piece->buf_in.width * to_roi));
+  const int full_h = MAX(roi_in->height, (int)lrintf((float)piece->buf_in.height * to_roi));
   dt_math_skinsmooth_process(in, out, iw, ih, ox, oy, width, height,
                              d->radius * gscale, d->strength, d->detail,
                              d->blemish, d->skingate, d->protect, excl, ew, eh,
-                             d->boost, domain, dw, dh, domain_ref, crep, dw, dh,
+                             d->excl_hard, d->boost, domain, dw, dh, domain_ref, crep, dw, dh,
                              gscale, d->edge_eps, d->texture, d->spot,
                              d->fdiag, roi_in->x, roi_in->y,
-                             piece->pipe->processed_width, piece->pipe->processed_height,
-                             d->moles);
+                             full_w, full_h, d->moles);
+
+  // publish the skin domain as a raster mask for other modules. The domain is
+  // 1 - excl_hard, i.e. the face oval minus the strand ring and everything
+  // BiSeNet calls not-skin -- the same set this module smooths, so a
+  // downstream "raster mask: skinsmooth" means what it says. Only built when
+  // some module actually asked for it: dt_iop_is_raster_mask_used() consults
+  // the users table the pixelpipe fills before this run.
+  if(dt_iop_is_raster_mask_used(self, BLEND_RASTER_ID) && d->excl_hard
+     && d->excl_w > 1 && d->excl_h > 1)
+  {
+    float *const rmask = dt_iop_image_alloc(width, height, 1);
+    if(rmask)
+    {
+      const int rw = d->excl_w, rh = d->excl_h;
+      for(int y = 0; y < height; y++)
+        for(int x = 0; x < width; x++)
+        {
+          // same mapping the exclusion sampler uses: roi offset in the roi's
+          // scaled space, normalized against the frame as this roi sees it
+          const float nx = ((float)(roi_in->x + x) + 0.5f) / (float)full_w;
+          const float ny = ((float)(roi_in->y + y) + 0.5f) / (float)full_h;
+          const float fx = CLAMPF(nx, 0.0f, 1.0f) * (rw - 1);
+          const float fy = CLAMPF(ny, 0.0f, 1.0f) * (rh - 1);
+          const int x0 = (int)fx, y0 = (int)fy;
+          const int x1 = MIN(rw - 1, x0 + 1), y1 = MIN(rh - 1, y0 + 1);
+          const float tx = fx - x0, ty = fy - y0;
+          const float a = d->excl_hard[(size_t)y0 * rw + x0];
+          const float b = d->excl_hard[(size_t)y0 * rw + x1];
+          const float c = d->excl_hard[(size_t)y1 * rw + x0];
+          const float e = d->excl_hard[(size_t)y1 * rw + x1];
+          const float prot = a + (b - a) * tx + (c - a) * ty + (a - b - c + e) * tx * ty;
+          rmask[(size_t)y * width + x] = 1.0f - CLAMPF(prot, 0.0f, 1.0f);
+        }
+      dt_iop_piece_set_raster(piece, rmask, roi_in, roi_out);
+    }
+  }
+  else
+    dt_iop_piece_clear_raster(piece, NULL);
 #else
   const size_t npixels = (size_t)iw * ih;
 
@@ -906,12 +996,15 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     {
       free(d->excl);
       d->excl = NULL;
+      free(d->excl_hard);
+      d->excl_hard = NULL;
       d->excl_w = d->excl_h = 0;
       free(d->boost);
       d->boost = NULL;
       d->boost_w = d->boost_h = 0;
       dt_vision_get_exclusion_mask(imgid, &d->excl, &d->excl_w, &d->excl_h,
-                                   &d->boost, &d->boost_w, &d->boost_h);
+                                   &d->boost, &d->boost_w, &d->boost_h,
+                                   &d->excl_hard);
       d->excl_imgid = imgid;
     }
     if(d->excl)
@@ -1144,6 +1237,7 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
 {
   dt_iop_skinsmooth_data_t *d = piece->data;
   free(d->excl);
+  free(d->excl_hard);
   free(d->boost);
   free(d->domain);
   free(d->domain_ref);
@@ -1193,12 +1287,39 @@ void gui_update(dt_iop_module_t *self)
 {
   dt_iop_skinsmooth_gui_data_t *g = (dt_iop_skinsmooth_gui_data_t *)self->gui_data;
   dt_iop_skinsmooth_params_t *p = (dt_iop_skinsmooth_params_t *)self->params;
-  if(g && g->moles) dt_bauhaus_combobox_set(g->moles, p->moles ? 1 : 0);
+  if(!g) return;
+  // every control, not just the combo. dt_bauhaus_slider_from_params wires a
+  // slider to self->params once, at gui_init; it does not re-read them. with
+  // only the combo refreshed here, switching instances, undoing, or loading a
+  // history entry left the sliders showing whatever the widget happened to
+  // hold while the module processed with the stored params -- measured: the
+  // panel read radius 30 / strength 100 / protect 100 on an image whose
+  // history said 6 / 60 / 0, so dragging the sliders looked inert.
+  if(g->radius)   dt_bauhaus_slider_set(g->radius, p->radius);
+  if(g->strength) dt_bauhaus_slider_set(g->strength, p->strength);
+  if(g->detail)   dt_bauhaus_slider_set(g->detail, p->detail);
+  if(g->blemish)  dt_bauhaus_slider_set(g->blemish, p->blemish);
+  if(g->spot)     dt_bauhaus_slider_set(g->spot, p->spot);
+  if(g->skingate) dt_bauhaus_slider_set(g->skingate, p->skingate);
+  if(g->protect)  dt_bauhaus_slider_set(g->protect, p->protect);
+  if(g->edge)     dt_bauhaus_slider_set(g->edge, p->edge);
+  if(g->texture)  dt_bauhaus_slider_set(g->texture, p->texture);
+  if(g->moles)    dt_bauhaus_combobox_set(g->moles, p->moles ? 1 : 0);
 }
 
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_skinsmooth_gui_data_t *g = IOP_GUI_ALLOC(skinsmooth);
+
+  // self->widget is the module's container and nothing creates it for us:
+  // dt_bauhaus_*_from_params adds every widget it builds with
+  // dt_gui_box_add(self->widget, ...) (imageop_gui.c:139). leaving it NULL
+  // made every one of those adds log "trying to add invalid widget to box"
+  // and the whole panel ended up detached from the module -- which is why
+  // the sliders could be dragged with the picture never changing.
+  // dt_gui_vbox(NULL) would put a literal NULL into the widget list and log
+  // "invalid widget"; the empty form expands to just the terminator.
+  self->widget = dt_gui_vbox();
 
   g->radius = dt_bauhaus_slider_from_params(self, N_("radius"));
   gtk_widget_set_tooltip_text(g->radius, _("frequency-separation radius; larger smooths wider blemishes"));
@@ -1259,7 +1380,7 @@ void gui_init(dt_iop_module_t *self)
   // knobs collapsed into a folded advanced section. the dtgtk expander
   // has no built-in click handling -- the arrow toggle in the header
   // drives it (same wiring as filmic's destination/display section)
-  GtkWidget *advanced = dt_gui_vbox(NULL);
+  GtkWidget *advanced = dt_gui_vbox();
   const GtkWidget *advanced_widgets[] = { g->radius,     g->detail, g->skingate,
                                           g->protect,    g->edge };
   for(guint i = 0; i < G_N_ELEMENTS(advanced_widgets); i++)

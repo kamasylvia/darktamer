@@ -283,6 +283,8 @@ void dtgtk_cairo_paint_masks_circle(cairo_t *cr, gint x, gint y, gint w, gint h,
 void dtgtk_cairo_paint_masks_ellipse(cairo_t *cr, gint x, gint y, gint w, gint h, gint flags, void *data);
 /** Paint a gradient icon for masks */
 void dtgtk_cairo_paint_masks_gradient(cairo_t *cr, gint x, gint y, gint w, gint h, gint flags, void *data);
+/** Paint a face outline icon for the skin-domain mask element */
+void dtgtk_cairo_paint_masks_skin(cairo_t *cr, gint x, gint y, gint w, gint h, gint flags, void *data);
 /** Paint a path icon for masks */
 void dtgtk_cairo_paint_masks_path(cairo_t *cr, gint x, gint y, gint w, gint h, gint flags, void *data);
 

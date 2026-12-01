@@ -750,12 +750,13 @@ static void _selection_actions_sync(dt_iop_module_t *module);
 // something else in another module's pixels
 
 // a shape or AI object: what can be linked. A parametric or raster element
-// is not, and neither is a clone/heal source nor a whole group
+// is not, and neither is a clone/heal source nor a whole group, nor the skin
+// domain, which has no geometry of its own to share or edit
 static gboolean _form_is_shape(const dt_masks_form_t *f)
 {
   return f
          && !(f->type & (DT_MASKS_GROUP | DT_MASKS_CLONE | DT_MASKS_NON_CLONE
-                         | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))
+                         | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_SKIN))
          && _form_kind(f);
 }
 
@@ -2673,6 +2674,36 @@ static void _blendop_masks_add_shape(GtkGestureSingle *gesture,
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(bd->masks_edit), FALSE);
   // we create the new form
   dt_masks_form_t *form = dt_masks_create(bd->masks_type[this]);
+
+  // the skin domain is the one element with nothing to draw: it recomputes
+  // from the Vision bridge when the group renders (masks/skin.c), so no
+  // gesture could finish it and a creation mode would wait forever. Add it the
+  // way the raster and parametric adds do, through the same call a drawn shape
+  // makes on its last click: dt_masks_gui_form_save_creation with no form gui
+  // registers the form, puts it in the module's group, names it and records
+  // the history item, without arming the canvas
+  if(form && bd->masks_type[this] == DT_MASKS_SKIN)
+  {
+    if(!dt_masks_skin_available(self))
+    {
+      dt_control_log(_("no face detected in this image, so there is no skin"
+                       " domain to add"));
+      dt_masks_free_form(form);
+      dt_control_queue_redraw_center();
+      return;
+    }
+    dt_print(DT_DEBUG_MASKS, "[masks] add skin domain form to '%s'", self->op);
+    dt_masks_gui_form_save_creation(darktable.develop, self, form, NULL);
+    // show the domain, as a drawn shape's last click leaves its shape on the
+    // canvas: the element has no outline, so the overlay is the only way to see
+    // that it was added at all
+    dt_masks_set_edit_mode(self, DT_MASKS_EDIT_FULL);
+    dt_masks_iop_update(self);
+    _queue_masks_list_rebuild(self);
+    dt_control_queue_redraw_center();
+    return;
+  }
+
   dt_masks_change_form_gui(form);
   darktable.develop->form_gui->creation_module = self;
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), TRUE);
@@ -6405,7 +6436,10 @@ dt_masks_controls_target_t dt_masks_model_controls_target(const dt_iop_gui_blend
     if(!f) return t;
     if(f->type & DT_MASKS_PARAMETRIC)
       t.param = TRUE;
-    else if(!(f->type & (DT_MASKS_GROUP | DT_MASKS_RASTER | DT_MASKS_OBJECT)))
+    // an AI object stored as pixels has no geometry, and neither has the skin
+    // domain: opacity is all either has
+    else if(!(f->type & (DT_MASKS_GROUP | DT_MASKS_RASTER | DT_MASKS_OBJECT
+                         | DT_MASKS_SKIN)))
       t.shape = TRUE;
   }
   else if(dt_is_valid_maskid(bd->panel_selected_group_cid))
@@ -7991,7 +8025,8 @@ static GList *_soloedit_formids(dt_iop_module_t *module)
   if(pt && dt_masks_point_is_marker(pt))
     return dt_masks_model_group_members(grp, bd->soloedit_formid);
   const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, bd->soloedit_formid);
-  if(form && (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))) return NULL;
+  if(form && (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_SKIN)))
+    return NULL;
   return g_list_prepend(NULL, GINT_TO_POINTER(bd->soloedit_formid));
 }
 
@@ -10988,7 +11023,7 @@ static void _soloedit_hover_scope(dt_iop_module_t *module, const GList *hovered)
   {
     if(g_list_find(solo, l->data)) continue;
     const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, GPOINTER_TO_INT(l->data));
-    if(!form || (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER))) continue;
+    if(!form || (form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_SKIN))) continue;
     extra = g_list_append(extra, l->data);
   }
 
@@ -12051,7 +12086,8 @@ static guint _form_kind(const dt_masks_form_t *form)
 {
   return form->type
          & (DT_MASKS_CIRCLE | DT_MASKS_PATH | DT_MASKS_GRADIENT | DT_MASKS_ELLIPSE
-            | DT_MASKS_BRUSH | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_OBJECT);
+            | DT_MASKS_BRUSH | DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_OBJECT
+            | DT_MASKS_SKIN);
 }
 
 /* detach every listed member from the module's mask group, and nothing else.
@@ -13938,6 +13974,7 @@ static const char *_kind_name(const guint kind, const gboolean plural)
   case DT_MASKS_PARAMETRIC: return plural ? _("parametric masks") : _("parametric mask");
   case DT_MASKS_RASTER: return plural ? _("raster masks") : _("raster mask");
   case DT_MASKS_OBJECT: return plural ? _("AI objects") : _("AI object");
+  case DT_MASKS_SKIN: return plural ? _("skin domains") : _("skin domain");
   default: return plural ? _("shapes") : _("shape");
   }
 }
@@ -13956,6 +13993,7 @@ static DTGTKCairoPaintIconFunc _kind_icon_paint(const guint kind)
   case DT_MASKS_PARAMETRIC: return dtgtk_cairo_paint_masks_parametric;
   case DT_MASKS_RASTER: return dtgtk_cairo_paint_masks_raster;
   case DT_MASKS_OBJECT: return dtgtk_cairo_paint_masks_object;
+  case DT_MASKS_SKIN: return dtgtk_cairo_paint_masks_skin;
   default: return NULL;
   }
 }
@@ -19082,6 +19120,12 @@ void dt_iop_gui_init_masks(GtkWidget *blendw, dt_iop_module_t *module)
 #ifdef HAVE_AI
       { DT_MASKS_OBJECT, N_("add AI object"), NULL, dtgtk_cairo_paint_masks_object },
 #endif
+      // the skin domain needs no model: Vision landmarks plus the face parser,
+      // so it is offered on every build. The element stores no pixels -- it
+      // recomputes the domain when the group renders (masks/skin.c). Its icon
+      // is a face outline, not the AI object glyph it shared: two buttons
+      // side by side with the same picture is a trap.
+      { DT_MASKS_SKIN, N_("add skin domain"), NULL, dtgtk_cairo_paint_masks_skin },
     };
     GtkWidget *shapes_box = dt_gui_hbox();
     for(int n = 0; n < DEVELOP_MASKS_NB_SHAPES; n++)

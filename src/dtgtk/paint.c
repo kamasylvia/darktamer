@@ -556,6 +556,34 @@ void dtgtk_cairo_paint_masks_ellipse(cairo_t *cr, const gint x, const gint y, co
   FINISH
 }
 
+// a face outline with two eyes and a mouth: the skin-domain mask element, which
+// had to be told apart from "add AI object" at a glance
+void dtgtk_cairo_paint_masks_skin(cairo_t *cr, const gint x, const gint y, const gint w, const gint h, gint flags, void *data)
+{
+  PREAMBLE(1, 1, 0, 0)
+
+  // the head: a tall oval
+  cairo_save(cr);
+  cairo_translate(cr, 0.5, 0.5);
+  cairo_scale(cr, 0.72, 0.92);
+  cairo_arc(cr, 0.0, 0.0, 0.5, 0, 6.2832);
+  cairo_restore(cr);
+  cairo_stroke(cr);
+
+  // two eyes
+  cairo_arc(cr, 0.33, 0.40, 0.07, 0, 6.2832);
+  cairo_fill(cr);
+  cairo_arc(cr, 0.67, 0.40, 0.07, 0, 6.2832);
+  cairo_fill(cr);
+
+  // the mouth
+  cairo_move_to(cr, 0.32, 0.68);
+  cairo_curve_to(cr, 0.42, 0.78, 0.58, 0.78, 0.68, 0.68);
+  cairo_stroke(cr);
+
+  FINISH
+}
+
 void dtgtk_cairo_paint_masks_gradient(cairo_t *cr, const gint x, const gint y, const gint w, const gint h, gint flags, void *data)
 {
   PREAMBLE(1, 1, -0.05, -0.05)

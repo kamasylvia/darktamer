@@ -28,9 +28,20 @@
 // mask rasterization resolution for exclusion masks: soft blobs do not
 // need more, and 512 keeps the OpenCL upload ~1.5MB
 //
-// coordinate convention: exclusion masks are raster TOP-left; the json
-// landmark coords are normalized TOP-left too (see vision_bridge.c)
+// that is the FLOOR, not the width: a full-body frame puts the face in a
+// tenth of the frame, which lands it on a 52x47 raster where the eye,
+// brow, lip and nose contours are themselves a dozen pixels across. every
+// landmark disc then covers a large share of a face that small, protect
+// reaches ~0.91 inside the face box, and both repair sliders and the
+// smoothing slider lose almost everything they were pointed at (measured:
+// excl 99.9% of the frame on a 1333x2000 portrait). the raster is grown
+// until the face diagonal reaches DT_VISION_EXCL_MIN_FACE_PX, capped by
+// DT_VISION_EXCL_WIDTH_MAX so the upload stays bounded.
 #define DT_VISION_EXCL_WIDTH 512
+#define DT_VISION_EXCL_WIDTH_MAX 2048
+// a face should occupy at least this many raster pixels on its diagonal
+// for landmark protection to be proportionate rather than absolute
+#define DT_VISION_EXCL_MIN_FACE_PX 220.0f
 
 typedef enum dt_vision_status_t
 {
@@ -100,8 +111,17 @@ int dt_vision_get_subject_mask(int32_t imgid, float **mask, int32_t *mw, int32_t
 // normalized-image coords) and must be free()d; 1 = protect. When Vision
 // is unavailable or the image has no faces, returns DT_VISION_UNSUPPORTED
 // and *mask is NULL.
+//
+// `hard` is the part of that mask which must never depend on a slider:
+// everything outside the face oval plus the strand ring. `mask` is the
+// full protection (hard + the landmark discs the "face feature protect"
+// slider scales). Splitting them keeps a user who turns protect down to 0
+// from also smoothing walls, hair and fabric -- which is exactly what
+// happened while they shared one raster (measured: 38.5% of the pixels
+// outside the face box changed at protect 0).
 int dt_vision_get_exclusion_mask(int32_t imgid, float **mask, int32_t *mw, int32_t *mh,
-                                 float **boost, int32_t *bw, int32_t *bh);
+                                 float **boost, int32_t *bw, int32_t *bh,
+                                 float **hard);
 // rasterize the repair domain for skinsmooth's blemish/spot sliders at
 // DT_VISION_EXCL_WIDTH resolution: 1 = semantic skin (repair allowed),
 // 0 = hair, cloth, background, eyes, lips, brows, glasses. the face

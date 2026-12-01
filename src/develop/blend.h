@@ -104,7 +104,7 @@ typedef enum dt_develop_mask_mode_t
   DEVELOP_MASK_CONDITIONAL = 1 << 2,                                                 // parametric mask
   DEVELOP_MASK_RASTER = 1 << 3,                                                      // raster mask
   DEVELOP_MASK_MASK_CONDITIONAL = (DEVELOP_MASK_MASK | DEVELOP_MASK_CONDITIONAL),    // drawn & parametric
-  DEVELOP_MASK_FLEXI = 1 << 4                                                        // flexi mask: a tree of groups
+  DEVELOP_MASK_FLEXI = 1 << 4                                                       // flexi mask: a tree of groups
 } dt_develop_mask_mode_t;
 
 typedef enum dt_develop_mask_combine_mode_t
@@ -362,9 +362,11 @@ extern const dt_introspection_type_enum_tuple_t dt_develop_feathering_guide_name
 extern const dt_introspection_type_enum_tuple_t dt_develop_invert_mask_names[];
 
 #ifdef HAVE_AI
-#define DEVELOP_MASKS_NB_SHAPES 6
+#define DEVELOP_MASKS_NB_SHAPES 7
 #else
-#define DEVELOP_MASKS_NB_SHAPES 5
+// six: the five drawn shapes plus the skin domain, which comes from Vision
+// rather than from an ONNX model and so is available without HAVE_AI
+#define DEVELOP_MASKS_NB_SHAPES 6
 #endif
 
 /** the kinds of member that have controls besides their opacity, each keeping

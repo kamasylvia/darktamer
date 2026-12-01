@@ -2265,6 +2265,18 @@ dt_masks_form_t *dt_masks_create(const dt_masks_type_t type)
     form->functions = &dt_masks_functions_raster;
   else if(type & DT_MASKS_OBJECT)
     form->functions = &dt_masks_functions_object;
+  else if(type & DT_MASKS_SKIN)
+  {
+    form->functions = &dt_masks_functions_skin;
+    // a skin element has nothing to edit, but several group paths assume a
+    // form has at least one point (the panel row counts them, the compositor
+    // reads points->data for the opacity of a member). Give it one inert
+    // point rather than leaving points NULL and relying on every caller to
+    // test -- the crash when the element was first added came from a path that
+    // did not.
+    void *pt = calloc(1, sizeof(struct dt_masks_point_group_t));
+    if(pt) form->points = g_list_append(form->points, pt);
+  }
 
   if(form->functions && form->functions->sanitize_config)
     form->functions->sanitize_config(type);

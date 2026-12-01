@@ -49,11 +49,20 @@ typedef enum dt_masks_type_t
   DT_MASKS_OBJECT = 1 << 8,
   DT_MASKS_PARAMETRIC = 1 << 9, // a parametric (blendif) mask as an element of a group
   DT_MASKS_RASTER = 1 << 10,    // another module's raster mask as an element of a group
+  // the skin domain from the Vision bridge, as an element of a group: the
+  // face oval minus the strand ring minus every BiSeNet non-skin class, i.e.
+  // the set skinsmooth acts on. Stored as pixels like an AI object, so it
+  // renders on any build and needs no Vision call when the sidecar is present.
+  DT_MASKS_SKIN = 1 << 11,
 } dt_masks_type_t;
 
 // the pixel forms, whose first point starts with a dt_dtdata_ref_t to their
 // pixels in the .dtdata sidecar (masks/pixel_mask.c). a new one goes here
-// too, or the sidecar sweep would delete what it references
+// too, or the sidecar sweep would delete what it references.
+// DT_MASKS_SKIN is NOT one of them: it stores no pixels, it recomputes the
+// domain from the Vision bridge when the mask is rendered, exactly like
+// skinsmooth does per process() call. That keeps it out of the sidecar, the
+// view grid and the AI object edit session.
 #define DT_MASKS_PIXEL_FORMS (DT_MASKS_OBJECT)
 
 /**masts states */
@@ -678,6 +687,9 @@ extern const dt_masks_functions_t dt_masks_functions_gradient;
 extern const dt_masks_functions_t dt_masks_functions_group;
 extern const dt_masks_functions_t dt_masks_functions_parametric;
 extern const dt_masks_functions_t dt_masks_functions_raster;
+extern const dt_masks_functions_t dt_masks_functions_skin;
+/** does this image have a skin domain to offer? FALSE without a face */
+gboolean dt_masks_skin_available(const dt_iop_module_t *module);
 /** a path was moved by (dx, dy), in normalized coordinates: what it keeps for
     its shrink or grow moves with it */
 void dt_masks_path_resize_follow_move(const dt_mask_id_t formid, const float dx, const float dy);

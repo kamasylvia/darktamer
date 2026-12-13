@@ -1331,7 +1331,13 @@ static void _gui_off_callback(GtkToggleButton *togglebutton,
         if(activate_expand && !module->expanded)
           dt_iop_gui_set_expanded(module, TRUE,
                                 dt_conf_get_bool("darkroom/ui/single_module"));
-        else if(special && module->expanded)
+        // crop and ashift enter their edit state from gui_focus(): without it
+        // the module is on but shows neither its guides nor the full-frame
+        // view, which made the power button look inert next to a click on the
+        // module header. Do it whether or not the module was expanded and
+        // whether or not activate_expand expanded it: a collapsed module
+        // still draws the crop box on the canvas
+        if(special)
         {
           // we want to unfocus / refocus to ensure valid data in all cases
           // as dt_iop_request_focus() does not handle this case.
@@ -1347,13 +1353,14 @@ static void _gui_off_callback(GtkToggleButton *togglebutton,
       // an off module is not rendered: its mask overlay and its compare
       // (the eye) have nothing to show, and stand down in both headers
       if(module->blend_data) dt_iop_gui_blend_mask_view_off(module);
-      if(!basics && module->expanded)
-      {
-        if(activate_expand)
-          dt_iop_gui_set_expanded(module, FALSE, FALSE);
-        else if(special)
-          dt_iop_request_focus(NULL);
-      }
+      if(!basics && module->expanded && activate_expand)
+        dt_iop_gui_set_expanded(module, FALSE, FALSE);
+      // a crop or ashift being switched off must leave its edit state even
+      // when the module is collapsed: the canvas guides live on gui_focus,
+      // and the old expanded-only branch left the crop box drawn over a
+      // disabled module
+      if(special && module->dev->gui_module == module)
+        dt_iop_request_focus(NULL);
     }
 
     dt_dev_add_history_item(module->dev, module, FALSE);

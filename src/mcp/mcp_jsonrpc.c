@@ -20,9 +20,11 @@
 #include "mcp/mcp_framing.h"
 #include "mcp/mcp_tools.h"
 
+#include <errno.h>
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(_WIN32)
 #include "win/getdelim.h" // getline() is not declared by MinGW
@@ -215,14 +217,22 @@ void mcp_jsonrpc_loop(FILE *in, FILE *out)
   mcp_framer_init(&fr);
   guint8 buf[16384];
   gboolean done = FALSE;
+  const int fd = fileno(in);
 
+  // one read, not a full buffer: a peer sends one request and then waits for
+  // the reply, so fread()'s "fill the buffer or hit EOF" would hold the first
+  // request back forever. read() returns whatever has arrived, and the framer
+  // reassembles the pieces
   while(!done)
   {
-    const size_t n = fread(buf, 1, sizeof(buf), in);
-    if(n == 0) break;
+    gssize n;
+    do
+      n = (gssize)read(fd, buf, sizeof(buf));
+    while(n < 0 && errno == EINTR);
+    if(n <= 0) break;
 
     const guint8 *p = buf;
-    gsize left = n;
+    gsize left = (gsize)n;
     for(;;)
     {
       gchar *msg = NULL;
@@ -235,7 +245,10 @@ void mcp_jsonrpc_loop(FILE *in, FILE *out)
       {
         JsonNode *resp = mcp_jsonrpc_error_node(NULL, MCP_ERR_PARSE,
                                                 "protocol error");
-        _write_node(out, resp, TRUE);
+        // answer in the peer's own framing: a newline peer cannot read a
+        // Content-Length frame, and fr.framing is FALSE until a first line
+        // says otherwise, which is also the MCP stdio default
+        _write_node(out, resp, fr.framing);
         json_node_unref(resp);
         continue;
       }
@@ -253,8 +266,11 @@ void mcp_jsonrpc_loop(FILE *in, FILE *out)
         resp = mcp_jsonrpc_handle(json_parser_get_root(parser), &shut);
         done = shut;
       }
-      if(resp) _write_node(out, resp, fr.framing);
-      json_node_unref(resp);
+      if(resp)
+      {
+        _write_node(out, resp, fr.framing);
+        json_node_unref(resp);
+      }
       g_object_unref(parser);
       g_free(msg);
       if(done) break;

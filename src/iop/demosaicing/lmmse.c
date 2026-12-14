@@ -50,11 +50,6 @@
    The default is now 2 times slower than RCD and 2 times faster than AMaZE
 */
 
-#ifdef __GNUC__
-  #pragma GCC push_options
-  #pragma GCC optimize ("fp-contract=fast", "finite-math-only", "no-math-errno")
-#endif
-
 #define BORDER_AROUND 4
 #define LMMSE_TILE_INT (DT_LMMSE_TILESIZE - 2 * BORDER_AROUND)
 #define w1 (DT_LMMSE_TILESIZE)
@@ -293,7 +288,7 @@ static void lmmse_demosaic(float *const restrict out,
             p7 = vlp[ w2];
             p8 = vlp[ w3];
             p9 = vlp[ w4];
-            mu = (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9) / 9.0f;
+            mu = (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9) * 0x1.c71c72p-4f; // / 9.0f;
             vx = 1e-7f + sqrf(p1 - mu) + sqrf(p2 - mu) + sqrf(p3 - mu) + sqrf(p4 - mu) + sqrf(p5 - mu) + sqrf(p6 - mu) + sqrf(p7 - mu) + sqrf(p8 - mu) + sqrf(p9 - mu);
             p1 -= vdiff[-w4];
             p2 -= vdiff[-w3];
@@ -571,11 +566,6 @@ static void lmmse_demosaic(float *const restrict out,
     dt_free_align(buffer);
   }
 }
-
-// revert specific aggressive optimizing
-#ifdef __GNUC__
-  #pragma GCC pop_options
-#endif
 
 #undef LMMSE_TILE_INT
 #undef BORDER_AROUND

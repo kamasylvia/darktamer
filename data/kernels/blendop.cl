@@ -171,6 +171,8 @@ typedef enum dt_dev_pixelpipe_display_mask_t
 } dt_dev_pixelpipe_display_mask_t;
 
 
+#pragma OPENCL FP_CONTRACT ON
+
 float
 blendif_factor_Lab(const float4 input, const float4 output,
                    const unsigned int blendif, global const float *parameters,
@@ -582,7 +584,7 @@ blendop_Lab(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o =  clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
+      o =  clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -599,7 +601,7 @@ blendop_Lab(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
 
     case DEVELOP_BLEND_DIFFERENCE2:
       to = fabs(a - b) / fabs(max - min);
-      to.x = fmax(to.x, fmax(to.y, to.z));
+      to.x = fmax3(to);
       o = clamp(la * (1.0f - opacity) + to * opacity, lmin, lmax);
       o.y = o.z = 0.0f;
       break;
@@ -850,7 +852,7 @@ blendop_RAW(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o = clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
+      o = clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -997,7 +999,7 @@ blendop_RAW4(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o = clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
+      o = clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -1146,7 +1148,7 @@ blendop_rgb_hsl(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_o
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o =  clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
+      o =  clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -1266,8 +1268,8 @@ blendop_rgb_hsl(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_o
       ta = RGB_2_HSV(a);
       tb = RGB_2_HSV(b);
       // blend color vectors of input and output
-      d = ta.y*dtcl_cos(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*dtcl_cos(DT_2PI_F*tb.x) * opacity;
-      s = ta.y*dtcl_sin(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*dtcl_sin(DT_2PI_F*tb.x) * opacity;
+      d = ta.y*cos(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*cos(DT_2PI_F*tb.x) * opacity;
+      s = ta.y*sin(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*sin(DT_2PI_F*tb.x) * opacity;
       to.x = fmod(atan2(s, d)/DT_2PI_F+1.0f, 1.0f);
       to.y = dt_fast_hypot(s, d);
       to.z = ta.z;
@@ -1658,12 +1660,14 @@ blendop_display_channel(__read_only image2d_t in_a, __read_only image2d_t in_b, 
   write_imagef(out, (int2)(x, y), a);
 }
 
+#pragma OPENCL FP_CONTRACT OFF
+
 static inline float calcBlendFactor(float val, float threshold)
 {
     // sigmoid function
     // result is in ]0;1] range
     // inflexion point is at (x, y) (threshold, 0.5)
-    return fp32_div(1.0f, 1.0f + dt_fast_expf(16.0f - threshold * val));
+    return dtcl_recip(1.0f + dt_fast_expf(16.0f - threshold * val));
 }
 
 __kernel void calc_Y0_mask(global float *mask,
@@ -1678,7 +1682,7 @@ __kernel void calc_Y0_mask(global float *mask,
   const int idx = mad24(row, w, col);
 
   const float4 pt = wb * fmax(0.0f, Areadpixel(in, col, row));
-  mask[idx] = dtcl_sqrt(fp32_div(pt.x + pt.y + pt.z, 3.0f));
+  mask[idx] = sqrt_refined(DT_ONE_THIRD * (pt.x + pt.y + pt.z));
 }
 
 __kernel void calc_scharr_mask(global float *in, global float *out, const int w, const int height)
@@ -1692,7 +1696,7 @@ __kernel void calc_scharr_mask(global float *in, global float *out, const int w,
   const int inrow = clamp(row, 1, height -2);
   const int idx = mad24(inrow, w, incol);
   const float gradient_magnitude = scharr_gradient(in, idx, w);
-  out[oidx] = clipf(gradient_magnitude / 16.0f);
+  out[oidx] = clipf(0.0625f * gradient_magnitude);
 }
 
 __kernel void calc_detail_blend(global float *in, global float *out, const int w, const int height, const float threshold, const int detail)

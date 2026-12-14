@@ -339,7 +339,7 @@ static gboolean _picks_toggle_flag(dt_iop_module_t *module,
                                    const dt_mask_id_t row_id,
                                    const dt_masks_pick_flag_t flag);
 static gboolean _picks_set_op(dt_iop_module_t *module, const dt_mask_id_t cid, const dt_masks_state_t flexi_op);
-static gboolean _nested_as_group(const dt_masks_point_group_t *pt, const dt_masks_form_t *form);
+static gboolean _nested_as_group(const dt_masks_form_t *form);
 static void _resume_pending_rename(dt_iop_module_t *module);
 static void _queue_link_peers_rebuild(const dt_iop_module_t *module);
 
@@ -1969,7 +1969,6 @@ static void _blendop_masks_mode_callback(const dt_develop_mask_mode_t mask_mode,
   {
     data->panel_selected_formid = INVALID_MASKID;
     data->panel_selected_group_cid = INVALID_MASKID;
-    data->canvas_hovered_formid = INVALID_MASKID;
     data->insert_active = FALSE;
   }
 
@@ -2637,16 +2636,6 @@ static void _blendop_masks_add_shape(GtkGestureSingle *gesture,
 
   if(this < 0) return;
 
-#ifdef HAVE_AI
-  if(bd->masks_type[this] == DT_MASKS_OBJECT && !dt_masks_object_available())
-  {
-    dt_control_log(_("AI model is not available. Check preferences > AI"));
-    return;
-  }
-#endif
-
-  _blendop_mask_enable(self);
-
   // if the clicked shape is already armed, clicking it again disarms it
   if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget))
      && darktable.develop->form_gui
@@ -2660,6 +2649,19 @@ static void _blendop_masks_add_shape(GtkGestureSingle *gesture,
     dt_control_queue_redraw_center();
     return;
   }
+
+#ifdef HAVE_AI
+  if(bd->masks_type[this] == DT_MASKS_OBJECT && !dt_masks_object_available())
+  {
+    dt_control_log(_("AI model is not available. Check preferences > AI"));
+    return;
+  }
+#endif
+
+  _blendop_mask_enable(self);
+  // the canvas draws no shapes for an off module (darkroom.c:1163), and
+  // _blendop_mask_enable() switches it on only with an off mask
+  if(!_module_switch_on(self)) return;
 
   _masks_shapes_set_inactive(bd);
 
@@ -4639,20 +4641,15 @@ GList *dt_masks_model_move_targets(dt_masks_form_t *grp, const GList *pts)
   return g_list_reverse(targets);
 }
 
-// the point whose flags the buttons of the row or header of pick `id` act on:
-// a group's marker, or the reference of a group shown as a row (see
-// _nested_as_group), as for a single click there. *as_group says which
+// the point whose flags the buttons of the row or header of pick `id` act on,
+// as for a single click there: an element's own, or a group's marker, never
+// the point holding a nested group. *as_group says which
 static dt_masks_point_group_t *_pick_flags_point(dt_masks_form_t *grp,
                                                  const dt_mask_id_t id,
                                                  gboolean *as_group)
 {
   dt_masks_point_group_t *pt = dt_masks_gui_group_point(grp, id);
-  *as_group = FALSE;
-  if(!pt || !dt_masks_point_is_marker(pt)) return pt;
-  const dt_masks_form_t *sub = dt_masks_model_nested_group_of(grp, id);
-  dt_masks_point_group_t *ref = _group_reference(grp, id);
-  if(ref && !_nested_as_group(ref, sub)) return ref;
-  *as_group = TRUE;
+  *as_group = pt && dt_masks_point_is_marker(pt);
   return pt;
 }
 
@@ -5198,13 +5195,15 @@ static void _refine_bypass_toggled(GtkToggleButton *btn, gpointer user_data)
   }
 }
 
-// the element hovered on the canvas, if it still exists (see
-// bd->canvas_hovered_formid)
+// the element hovered on the canvas, if it still exists. Read from the canvas'
+// own state (form_gui->canvas_hover_formid) rather than a copy of it, which
+// could outlive the hover when the canvas resets its own
 static dt_mask_id_t _canvas_hovered(const dt_iop_gui_blend_data_t *bd)
 {
-  return dt_is_valid_maskid(bd->canvas_hovered_formid)
-             && dt_masks_get_from_id(darktable.develop, bd->canvas_hovered_formid)
-           ? bd->canvas_hovered_formid
+  const dt_masks_form_gui_t *gui = darktable.develop ? darktable.develop->form_gui : NULL;
+  return gui && dt_is_valid_maskid(gui->canvas_hover_formid)
+             && dt_masks_get_from_id(darktable.develop, gui->canvas_hover_formid)
+           ? gui->canvas_hover_formid
            : INVALID_MASKID;
 }
 
@@ -6117,7 +6116,7 @@ static void _controls_resize_settings_clicked(GtkWidget *slider, dt_masks_contro
                "of the largest dimension of the path as it is before it is resized"));
   dt_gui_box_add(box, section);
   const char *const units[] = { "pixels", "% of path size" };
-  const char *const unit_labels[] = { _("pixels"), _("% of path size") };
+  const char *const unit_labels[] = { _("pixels"), /* xgettext:no-c-format */ _("% of path size") };
   _masks_conf_items(box, "masks/path_resize_unit", units, unit_labels, 2,
                     _controls_resize_unit_changed, ctx);
 
@@ -7289,19 +7288,43 @@ static void _apply_group_visibility(GtkWidget *w, const guint solo_key)
 // hides members (DT_MASKS_STATE_HIDDEN), and it keeps visible the soloed group,
 // the element soloed and every group holding it, at any depth. An empty group
 // never holds what is soloed, so it dims while any solo is on. The one rule for
-// a header built with the list and one refreshed in place
-static gboolean _group_solo_suppressed(const dt_iop_gui_blend_data_t *bd, GList *first)
+// a header built with the list and one refreshed in place.
+// Solo hides a nested group by its members, never by the point holding it
+// (dt_masks_group_isolate_state), so a nested group is unused when it reads
+// as suppressed itself
+static gboolean _group_solo_suppressed_at(const dt_iop_gui_blend_data_t *bd,
+                                          const GList *first,
+                                          const int depth)
 {
   gboolean empty = TRUE;
-  for(GList *m = first; m; m = g_list_next(m))
+  for(const GList *m = first; m; m = g_list_next(m))
   {
     const dt_masks_point_group_t *pm = m->data;
+    if(dt_masks_point_is_marker(pm)) continue;
     // a member the list drops (see _pack_group) does not count either
-    if(!dt_masks_get_from_id(darktable.develop, pm->formid)) continue;
-    if(!(pm->state & DT_MASKS_STATE_HIDDEN)) return FALSE;
+    const dt_masks_form_t *f = dt_masks_get_from_id(darktable.develop, pm->formid);
+    if(!f) continue;
     empty = FALSE;
+    if(pm->state & DT_MASKS_STATE_HIDDEN) continue;
+    const dt_masks_point_group_t *mk =
+      (f->type & DT_MASKS_GROUP) && !(f->type & DT_MASKS_CLONE) ? dt_masks_group_marker(f)
+                                                                 : NULL;
+    if(!mk || depth >= DT_MASKS_NESTING_MAX || (guint)mk->formid == bd->solo_group_key
+       || !_group_solo_suppressed_at(bd, f->points, depth + 1))
+      return FALSE;
   }
   return !empty || dt_is_valid_maskid(bd->solo_formid) || bd->solo_group_key != 0;
+}
+
+static gboolean _group_solo_suppressed(const dt_iop_gui_blend_data_t *bd, GList *first)
+{
+  return _group_solo_suppressed_at(bd, first, 0);
+}
+
+gboolean dt_masks_model_group_solo_suppressed(const dt_iop_gui_blend_data_t *bd,
+                                              const dt_masks_form_t *g)
+{
+  return g && _group_solo_suppressed(bd, g->points);
 }
 
 // dim a group header while solo leaves nothing in its group in use
@@ -8299,15 +8322,13 @@ void dt_iop_gui_blend_masks_select_form(dt_iop_module_t *module, const dt_mask_i
 // defined with the rest of the list-row hover machinery further down
 static void _row_hover_wash(dt_iop_gui_blend_data_t *bd, GtkWidget *target);
 
-// show the element the pointer is over on the canvas (`formid`) in the
-// selection panel in place of the selection, which stays what it is: solo edit
-// keeps the selected group's other shapes editable on the canvas. INVALID shows
-// the selection again
-static void _hover_show(dt_iop_module_t *module, const dt_mask_id_t formid)
+// show the element the pointer is over on the canvas (form_gui->canvas_hover_formid,
+// set by the caller) in the selection panel in place of the selection, which
+// stays what it is: solo edit keeps the selected group's other shapes editable
+// on the canvas. INVALID shows the selection again
+static void _hover_show(dt_iop_module_t *module)
 {
   dt_iop_gui_blend_data_t *bd = module->blend_data;
-  if(formid == bd->canvas_hovered_formid) return;
-  bd->canvas_hovered_formid = formid;
   _flexi_refine_follow_selection(bd);
   _controls_panel_sync(module, FALSE);
 }
@@ -8321,7 +8342,7 @@ void dt_iop_gui_blend_masks_hover_form(dt_iop_module_t *module, const dt_mask_id
   if(!module) return;
   dt_iop_gui_blend_data_t *bd = module->blend_data;
   if(!bd || !bd->masks_list_box || !bd->shapes_support) return;
-  _hover_show(module, formid);
+  _hover_show(module);
   GtkWidget *box = GTK_WIDGET(bd->masks_list_box);
   if(!dt_is_valid_maskid(formid))
   {
@@ -8544,32 +8565,6 @@ static gboolean _op_is_bypassed(const int state)
   return (state & DT_MASKS_STATE_OP_BYPASS) != 0;
 }
 
-static GdkPixbuf *_op_pixbuf(DTGTKCairoPaintIconFunc paint)
-{
-  // GTK shows a pixbuf icon at its pixel size divided by the scale factor
-  // (gtkiconhelper.c, ensure_surface_for_gicon), so render it in device
-  // pixels
-  const int w = (int)DT_PIXEL_APPLY_DPI(16), h = w;
-  const double ppd = darktable.gui->ppd;
-  const int pw = (int)(w * ppd), ph = (int)(h * ppd);
-  cairo_surface_t *cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
-  cairo_t *cr = cairo_create(cst);
-  cairo_scale(cr, ppd, ppd);
-  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.5));
-  dt_gui_gtk_set_source_rgba(cr, DT_GUI_COLOR_BUTTON_FG, 1.0);
-  paint(cr, 0, 0, w, h, 0, NULL);
-  cairo_destroy(cr);
-  guchar *data = cairo_image_surface_get_data(cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, pw, ph);
-  GdkPixbuf *shared =
-    gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, pw, ph,
-                             cairo_image_surface_get_stride(cst), NULL, NULL);
-  GdkPixbuf *owned = gdk_pixbuf_copy(shared); // own the pixels, then drop the surface
-  g_object_unref(shared);
-  cairo_surface_destroy(cst);
-  return owned;
-}
-
 // "add group": clicking the button opens an operator chooser; picking an
 // operator nests a new, empty group of that operator in the target group (see
 // _stage_new_group). The icon is a fixed "+": it reflects neither the
@@ -8600,12 +8595,7 @@ static GMenuItem *_op_gmenu_item_target(DTGTKCairoPaintIconFunc paint,
   g_menu_item_set_action_and_target_value(it, action, g_variant_new_int32(target));
   if(tooltip)
     g_menu_item_set_attribute(it, "tooltip", "s", _(tooltip));
-  GdkPixbuf *pb = _op_pixbuf(paint);
-  if(pb)
-  {
-    g_menu_item_set_icon(it, G_ICON(pb));
-    g_object_unref(pb);
-  }
+  dt_gui_menu_item_set_paint_icon(it, paint);
   return it;
 }
 
@@ -8624,14 +8614,12 @@ static GMenuItem *_flexi_op_gmenu_item(const int i, const char *action, const in
   return it;
 }
 
-// a menu of every group operator but `skip` (-1 for none), each item's
-// target its operator's bit
-static GMenu *_flexi_op_menu_model(const char *action, const int skip)
+// a menu of every group operator, each item's target its operator's bit
+static GMenu *_flexi_op_menu_model(const char *action)
 {
   GMenu *menu = g_menu_new();
   for(int i = 0; i < DT_MASKS_FLEXI_OPS_COUNT; i++)
   {
-    if((int)dt_masks_flexi_ops[i].bit == skip) continue;
     GMenuItem *it = _flexi_op_gmenu_item(i, action, dt_masks_flexi_ops[i].bit);
     g_menu_append_item(menu, it);
     g_object_unref(it);
@@ -9912,7 +9900,9 @@ static void _clear_stale_formid_refs(dt_iop_gui_blend_data_t *bd, const dt_mask_
   if(bd->panel_selected_formid == id) bd->panel_selected_formid = INVALID_MASKID;
   // a shape deleted from the canvas is the one under the pointer, which takes
   // the selection's place in the selection panel (_canvas_hovered)
-  if(bd->canvas_hovered_formid == id) bd->canvas_hovered_formid = INVALID_MASKID;
+  if(darktable.develop && darktable.develop->form_gui
+     && darktable.develop->form_gui->canvas_hover_formid == id)
+    darktable.develop->form_gui->canvas_hover_formid = INVALID_MASKID;
   if(bd->solo_formid == id) bd->solo_formid = INVALID_MASKID;
   if(bd->soloedit_formid == id) bd->soloedit_formid = INVALID_MASKID;
 }
@@ -10447,12 +10437,7 @@ static GMenu *_multi_move_menu(dt_iop_module_t *module, dt_masks_form_t *grp, co
     gchar *label = g_strdup_printf("%*s%s", 2 * _list_depth(grp, _group_of(grp, cid)), "", name);
     GMenuItem *item = g_menu_item_new(label, NULL);
     g_menu_item_set_action_and_target_value(item, "masks_multi_act.move", g_variant_new_int32(cid));
-    GdkPixbuf *icon = _op_pixbuf(_flexi_op_paint(marker->state));
-    if(icon)
-    {
-      g_menu_item_set_icon(item, G_ICON(icon));
-      g_object_unref(icon);
-    }
+    dt_gui_menu_item_set_paint_icon(item, _flexi_op_paint(marker->state));
     g_menu_item_set_attribute(item, "tooltip", "s", _flexi_op_name(marker->state));
     g_menu_append_item(menu, item);
     g_object_unref(item);
@@ -10579,7 +10564,7 @@ static void _multi_act_group(GSimpleAction *action, GVariant *param, gpointer an
 static void _multi_group_clicked(GtkButton *button, dt_iop_module_t *module)
 {
   if(dt_develop_blend_mask_locked(module->blend_params)) return;
-  GMenu *ops = _flexi_op_menu_model("masks_multi_act.group", -1);
+  GMenu *ops = _flexi_op_menu_model("masks_multi_act.group");
   GMenu *menu = g_menu_new();
   dt_iop_gui_blend_data_t *bd = module->blend_data;
   GList *pts = dt_masks_model_picked_points(dt_masks_gui_module_mask_group(module), bd->masks_picked);
@@ -11500,7 +11485,8 @@ static void _group_rename_commit(GtkWidget *entry, dt_iop_module_t *module)
   dt_mask_id_t cid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(entry), "group-cid"));
   if(txt && *txt)
   {
-    dt_masks_point_group_t *marker = dt_masks_gui_group_point(dt_masks_gui_module_flexi_group(module, &cid), cid);
+    dt_masks_form_t *grp = dt_masks_gui_module_flexi_group(module, &cid);
+    dt_masks_point_group_t *marker = dt_masks_gui_group_point(grp, cid);
     if(marker)
     {
       // the marker is stored as raw bytes, so no tail of the old name may stay
@@ -12021,7 +12007,7 @@ static void _build_new_group_op_menu(GtkWidget *anchor, dt_iop_module_t *module)
     g_object_unref(action_group);
   }
 
-  GMenu *menu = _flexi_op_menu_model("masks_new_op.add", -1);
+  GMenu *menu = _flexi_op_menu_model("masks_new_op.add");
   darktable.gui->active_popover_menu = dt_gui_popover_menu_from_model(anchor, menu);
   gtk_popover_popup(GTK_POPOVER(darktable.gui->active_popover_menu));
   g_object_unref(menu);
@@ -12445,7 +12431,8 @@ static void _visibility_group_pressed(GtkGestureSingle *gesture,
 static void
 _flexi_op_apply(dt_iop_module_t *module, dt_mask_id_t cid, const dt_masks_state_t flexi_op)
 {
-  dt_masks_point_group_t *marker = dt_masks_gui_group_point(dt_masks_gui_module_flexi_group(module, &cid), cid);
+  dt_masks_form_t *grp = dt_masks_gui_module_flexi_group(module, &cid);
+  dt_masks_point_group_t *marker = dt_masks_gui_group_point(grp, cid);
   if(!marker) return;
   marker->state = (marker->state & ~DT_MASKS_STATE_FLEXI_OP) | (flexi_op & DT_MASKS_STATE_FLEXI_OP);
   dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
@@ -12510,7 +12497,7 @@ static void _build_flexi_op_menu(GtkWidget *anchor, dt_iop_module_t *module, con
                             g_variant_new_int32(head ? (head->state & DT_MASKS_STATE_FLEXI_OP) : 0));
 
   // under a caption, since the icon opening it does not say what it chooses
-  GMenu *ops = _flexi_op_menu_model("masks_flexi_op.set", -1);
+  GMenu *ops = _flexi_op_menu_model("masks_flexi_op.set");
   GMenu *menu = g_menu_new();
   g_menu_append_section(menu, _("select group operator"), G_MENU_MODEL(ops));
   g_object_unref(ops);
@@ -12540,7 +12527,8 @@ static void _group_flexi_op_pressed(GtkGestureSingle *gesture,
 // group's operator stays as it was
 static void _group_toggle_bypass(dt_iop_module_t *module, dt_mask_id_t cid)
 {
-  dt_masks_point_group_t *marker = dt_masks_gui_group_point(dt_masks_gui_module_flexi_group(module, &cid), cid);
+  dt_masks_form_t *grp = dt_masks_gui_module_flexi_group(module, &cid);
+  dt_masks_point_group_t *marker = dt_masks_gui_group_point(grp, cid);
   if(!marker) return;
   marker->state ^= DT_MASKS_STATE_OP_BYPASS;
   _commit_structure_change(module);
@@ -12591,14 +12579,28 @@ static void _invert_group_members(dt_iop_module_t *module, const dt_mask_id_t ci
 // flag on the group's marker, unlike _invert_group_members' one-shot member
 // flip. Individual members' own DT_MASKS_STATE_INVERSE bits are untouched --
 // the two are independent.
-static void _group_toggle_output_invert(dt_iop_module_t *module, const dt_mask_id_t cid)
+static void _group_toggle_output_invert(dt_iop_module_t *module, dt_mask_id_t cid)
 {
-  dt_masks_point_group_t *marker = dt_masks_gui_group_point(dt_masks_gui_module_mask_group(module), cid);
+  const gboolean fresh = !dt_masks_gui_module_mask_group(module);
+  dt_masks_form_t *grp = dt_masks_gui_module_flexi_group(module, &cid);
+  dt_masks_point_group_t *marker = dt_masks_gui_group_point(grp, cid);
   if(!marker) return;
   marker->state ^= DT_MASKS_STATE_OP_INVERT;
+  dt_iop_gui_blend_data_t *bd = module->blend_data;
+  if(fresh)
+  {
+    // select the newly created root group immediately so back-to-back
+    // shortcut/Lua calls before the idle rebuild still target it
+    if(bd && !dt_is_valid_maskid(bd->panel_selected_group_cid)
+       && !dt_is_valid_maskid(bd->panel_selected_formid))
+      bd->panel_selected_group_cid = cid;
+    // the group form was just created: rebuild the list so the placeholder
+    // header picks up the real group id and any default layout subgroups
+    _commit_structure_change(module);
+    return;
+  }
   dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
   // changes no row, only the group's handle: updated in place
-  dt_iop_gui_blend_data_t *bd = module->blend_data;
   if(bd && bd->masks_list_box)
     _apply_group_output_invert_icon(GTK_WIDGET(bd->masks_list_box), (guint)cid,
                                     (marker->state & DT_MASKS_STATE_OP_INVERT) != 0);
@@ -12626,7 +12628,8 @@ static void _group_opacity_changed(GtkWidget *w, dt_iop_module_t *module)
 {
   if(DT_IN_GUI_UPDATE()) return;
   dt_mask_id_t cid = _header_cid(w);
-  dt_masks_point_group_t *marker = dt_masks_gui_group_point(dt_masks_gui_module_flexi_group(module, &cid), cid);
+  dt_masks_form_t *grp = dt_masks_gui_module_flexi_group(module, &cid);
+  dt_masks_point_group_t *marker = dt_masks_gui_group_point(grp, cid);
   if(!marker) return;
   const float value = dt_bauhaus_slider_get(w);
   marker->group_opacity = value;
@@ -13578,15 +13581,8 @@ static GtkWidget *_make_pending_shape_row(dt_iop_module_t *module, dt_masks_form
   }
   else if(kind == DT_MASKS_GRADIENT)
   {
-    dt_gui_box_add(controls_box,
-                   _forward_target(
-                     _pending_conf_slider_new(
-                       module, DT_MASKS_CONF(form->type, gradient, compression), NULL,
-                       _blend_masks_properties[DT_MASKS_PROPERTY_COMPRESSION].name, 0.001f,
-                       1.0f, 2, "%",
-                       _("compression of the next gradient, before it is placed --\n"
-                         "same as shift+scrolling on canvas")),
-                     DT_MASKS_PROPERTY_COMPRESSION, INVALID_MASKID));
+    // curvature before compression: the committed row lays its sliders out in
+    // dt_masks_property_t order, and they must not swap places on commit
     dt_gui_box_add(controls_box,
                    _forward_target(
                      _pending_conf_slider_new(
@@ -13596,6 +13592,15 @@ static GtkWidget *_make_pending_shape_row(dt_iop_module_t *module, dt_masks_form
                        _("curvature of the next gradient, before it is placed --\n"
                          "same as scrolling on canvas")),
                      DT_MASKS_PROPERTY_CURVATURE, INVALID_MASKID));
+    dt_gui_box_add(controls_box,
+                   _forward_target(
+                     _pending_conf_slider_new(
+                       module, DT_MASKS_CONF(form->type, gradient, compression), NULL,
+                       _blend_masks_properties[DT_MASKS_PROPERTY_COMPRESSION].name, 0.001f,
+                       1.0f, 2, "%",
+                       _("compression of the next gradient, before it is placed --\n"
+                         "same as shift+scrolling on canvas")),
+                     DT_MASKS_PROPERTY_COMPRESSION, INVALID_MASKID));
   }
   else if(kind == DT_MASKS_BRUSH)
   {
@@ -13999,7 +14004,7 @@ static void _pack_group_members(dt_iop_module_t *module,
                                 const dt_mask_id_t cid,
                                 GList *fids);
 static void _pack_subgroup(dt_iop_module_t *module, dt_masks_form_t *sub, GtkWidget *box);
-static gboolean _nested_as_group(const dt_masks_point_group_t *pt, const dt_masks_form_t *form);
+static gboolean _nested_as_group(const dt_masks_form_t *form);
 
 // --- drag handle ----------------------------------------------------------
 // the grip that reorders a row: a windowed event box that is the drag source
@@ -16531,9 +16536,10 @@ static gboolean _masks_panel_reconcile(dt_iop_module_t *module,
   if(!rewinding && dt_is_valid_maskid(bd->panel_selected_formid)
      && !dt_masks_gui_group_point(grp, bd->panel_selected_formid))
     bd->panel_selected_formid = INVALID_MASKID;
-  if(dt_is_valid_maskid(bd->canvas_hovered_formid)
-     && !dt_masks_gui_group_point(grp, bd->canvas_hovered_formid))
-    bd->canvas_hovered_formid = INVALID_MASKID;
+  if(darktable.develop && darktable.develop->form_gui
+     && dt_is_valid_maskid(darktable.develop->form_gui->canvas_hover_formid)
+     && !dt_masks_gui_group_point(grp, darktable.develop->form_gui->canvas_hover_formid))
+    darktable.develop->form_gui->canvas_hover_formid = INVALID_MASKID;
   _select_mask_group_if_none(bd);
 
   // refresh the insert hint now (not just at the very end, its other call
@@ -16895,12 +16901,11 @@ static void _pack_group(dt_iop_module_t *module,
   // a group nested in another is one member of its holder, which the holder's
   // operator combines with the others (dev-doc/masks_data_model.md)
   const gboolean nested = grp && grp != dt_masks_gui_module_mask_group(module);
-  // a nested group shown in place of its member row (see _nested_as_group):
-  // its header moves the nested group. One whose member row shows moves by
-  // that row
+  // a nested group's header moves it: it is drawn in place of the point
+  // holding it (see _nested_as_group)
   const dt_masks_point_group_t *nested_ref =
     nested ? dt_masks_gui_group_point(dt_masks_gui_module_mask_group(module), grp->formid) : NULL;
-  const gboolean movable = nested_ref && _nested_as_group(nested_ref, grp);
+  const gboolean movable = nested_ref && _nested_as_group(grp);
 
   // the title's tooltip, a line for each thing this header offers, joined:
   // the mask's own group is neither renamed nor moved, and deleting it resets
@@ -17838,25 +17843,24 @@ void dt_masks_gui_build_list(dt_iop_module_t *module)
   // DT_MASKS_PANEL_DUMP=1 prints the finished list as a tree: widget type, CSS
   // node name, style classes, visibility and allocated size. The panel's look
   // is decided by CSS over a tree this file builds through several different
-  // paths (a group via _pack_group, a nested one as an element row
-  // via _make_shape_row), and working out from the source which rule reaches
-  // which widget is unreliable. Deferred to an idle so the sizes printed are
+  // paths (a group via _pack_group, a nested one via _pack_subgroup), and
+  // working out from the source which rule reaches which widget is
+  // unreliable. Deferred to an idle so the sizes printed are
   // the ones after layout, not the stale ones from before it.
   if(g_getenv("DT_MASKS_PANEL_DUMP"))
     g_idle_add(_dump_masks_panel_tree_idle, module);
 }
 
-// a member that is a nested group, shown as a group of its own like a
-// top-level one: it holds one group, and its reference carries nothing the
-// group's header cannot show (migration moves a reference's opacity and
-// inversion onto the group's marker where that is exact, masks.c
-// _fold_nested_refs). Anything else keeps the element row that shows it
-static gboolean _nested_as_group(const dt_masks_point_group_t *pt, const dt_masks_form_t *form)
+// a member that is a nested group, drawn as a group of its own like a
+// top-level one, by its header. Whatever the point holding it carries is not
+// looked at: it carries nothing (dev-doc/masks_data_model.md), since
+// migration moves a classic reference's settings onto the group's marker
+// (masks.c _fold_nested_refs) and the panel never writes there. Only a
+// malformed group, without exactly one marker, has no header to draw and
+// keeps an element row
+static gboolean _nested_as_group(const dt_masks_form_t *form)
 {
   if(!(form->type & DT_MASKS_GROUP) || (form->type & DT_MASKS_CLONE))
-    return FALSE;
-  if(pt->opacity != 1.0f || pt->refinement.enabled != DT_MASKS_REFINE_OFF
-     || (pt->state & (DT_MASKS_STATE_INVERSE | DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)))
     return FALSE;
   if(!dt_masks_group_marker(form)) return FALSE;
   for(const GList *l = g_list_next(form->points); l; l = g_list_next(l))
@@ -17961,7 +17965,7 @@ static void _pack_group_members(dt_iop_module_t *module,
       continue;
     }
     GtkWidget *row;
-    if(_nested_as_group(fpt, form))
+    if(_nested_as_group(form))
     {
       // packed as its own group, header and all, in this element's place
       row = dt_gui_vbox();
@@ -18354,13 +18358,27 @@ static void _shortcut_invert_selected_group(dt_action_t *action)
 static void _shortcut_invert_selected_group_output(dt_action_t *action)
 {
   const dt_iop_gui_blend_data_t *bd = _shortcut_target();
-  if(bd && bd->masks_picked)
-    _shortcut_picks_flag(bd, DT_MASKS_PICK_FLAG_INVERT);
-  else
+  if(!bd) return;
+  if(bd->masks_picked)
   {
-    const dt_mask_id_t cid = _shortcut_selected_group();
-    if(dt_is_valid_maskid(cid)) _group_toggle_output_invert(dt_dev_gui_module(), cid);
+    _shortcut_picks_flag(bd, DT_MASKS_PICK_FLAG_INVERT);
+    return;
   }
+  dt_mask_id_t cid = _shortcut_selected_group();
+  if(!dt_is_valid_maskid(cid))
+  {
+    // a flexi mask with no group form yet selects the root group it will have:
+    // let _group_toggle_output_invert() create it on first toggle
+    const dt_develop_blend_params_t *bp = bd->module ? bd->module->blend_params : NULL;
+    if(!bd->masks_inited || !bd->shapes_support || !bp
+       || dt_develop_blend_mask_locked(bp)
+       || (bp->mask_mode & DEVELOP_MASK_RASTER)
+       || dt_masks_gui_module_mask_group(bd->module))
+      return;
+  }
+  else if(dt_develop_blend_mask_locked(bd->module->blend_params))
+    return;
+  _group_toggle_output_invert(bd->module, cid);
 }
 
 static void _shortcut_invert_selected_element(dt_action_t *action)
@@ -18447,32 +18465,16 @@ static const dt_masks_point_group_t *_selection_point(dt_iop_module_t *module,
 }
 
 // can the selection `pt` (an element, or a group by its marker) be wrapped or
-// composed, and if so which operator `*skip` its new group must not have: the
-// one a group composing would only add one more member to (or -1 for none).
-// A member past the base of a group folding in order is offered all, as
-// `a - (b - c)` is no `a - b - c`
-static gboolean _restructure_skip(dt_iop_module_t *module,
-                                  const dt_masks_point_group_t *pt,
-                                  const dt_mask_id_t id,
-                                  const gboolean group,
-                                  int *skip)
+// composed
+static gboolean _restructurable(dt_iop_module_t *module,
+                                const dt_masks_point_group_t *pt,
+                                const dt_mask_id_t id,
+                                const gboolean group)
 {
-  dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
-  if(group)
-  {
-    *skip = pt ? (int)(pt->state & DT_MASKS_STATE_FLEXI_OP) : 0;
-    return _restructurable_group(module, id) != NULL;
-  }
+  if(group) return _restructurable_group(module, id) != NULL;
   dt_masks_form_t *owner = NULL;
-  GList *node = pt ? _point_node_at(grp, pt, &owner) : NULL;
-  if(!node || !(owner->type & DT_MASKS_GROUP)) return FALSE;
-  const int flexi_op = ((dt_masks_point_group_t *)owner->points->data)->state & DT_MASKS_STATE_FLEXI_OP;
-  // composing the base with its group's operator adds a member, as it does
-  // anywhere in a group whose members fold in any order
-  const gboolean ordered =
-    flexi_op & (DT_MASKS_STATE_FLEXI_DIFFERENCE | DT_MASKS_STATE_FLEXI_EXCLUSION);
-  *skip = ordered && owner->points->next != node ? -1 : flexi_op;
-  return TRUE;
+  GList *node = pt ? _point_node_at(dt_masks_gui_module_mask_group(module), pt, &owner) : NULL;
+  return node && (owner->type & DT_MASKS_GROUP);
 }
 
 // the selection and its module, as the menu of the wand button left them for
@@ -18529,10 +18531,9 @@ static void _selection_menu_ops(GMenu *menu,
                                 const char *label,
                                 const char *tooltip,
                                 const char *caption,
-                                const char *action,
-                                const int skip)
+                                const char *action)
 {
-  GMenu *ops = _flexi_op_menu_model(action, skip);
+  GMenu *ops = _flexi_op_menu_model(action);
   GMenu *sub = g_menu_new();
   g_menu_append_section(sub, caption, G_MENU_MODEL(ops));
   GMenuItem *it = g_menu_item_new_submenu(label, G_MENU_MODEL(sub));
@@ -18547,20 +18548,20 @@ static void _selection_menu_ops(GMenu *menu,
 // group, compose it (into a new group, under an empty one to fill) or, for a
 // group, simplify it. The mask's own group is wrapped by no one, as nothing
 // holds it
-static GMenu *_selection_menu(const gboolean wrappable, const gboolean group, const int skip)
+static GMenu *_selection_menu(const gboolean wrappable, const gboolean group)
 {
   GMenu *items = g_menu_new();
   if(wrappable)
     _selection_menu_ops(items, _("wrap in group"),
                         _("put the selection in a new group of the chosen operator,\n"
                           "where it is, to combine it with what you add to that group"),
-                        _("wrap in a new group of"), "masks_selection_act.wrap", skip);
+                        _("wrap in a new group of"), "masks_selection_act.wrap");
   _selection_menu_ops(items, _("compose"),
                       _("use the selection as a building block for a larger mask, for\n"
                         "example to subtract from it or to intersect it with something\n"
                         "else: it goes into a new group of the chosen operator, with an\n"
                         "empty group on top to draw into"),
-                      _("compose in a new group of"), "masks_selection_act.compose", skip);
+                      _("compose in a new group of"), "masks_selection_act.compose");
   GMenuItem *simplify = g_menu_item_new(_("simplify"), "masks_selection_act.simplify");
   g_menu_item_set_attribute(simplify, "tooltip", "s",
                             group ? _("remove the groups inside this one that change nothing;\n"
@@ -18581,8 +18582,7 @@ static void _selection_compose_clicked(GtkButton *button, dt_iop_module_t *modul
   gboolean group;
   if(!_selection_target(module, &id, &group)) return;
   const dt_masks_point_group_t *pt = _selection_point(module, id, group);
-  int skip = -1;
-  if(!_restructure_skip(module, pt, id, group, &skip)) return;
+  if(!_restructurable(module, pt, id, group)) return;
   const gboolean whole = group && id == _mask_group_cid(module);
 
   GtkWidget *anchor = GTK_WIDGET(button);
@@ -18602,7 +18602,7 @@ static void _selection_compose_clicked(GtkButton *button, dt_iop_module_t *modul
   gtk_widget_insert_action_group(anchor, "masks_selection_act", G_ACTION_GROUP(sag));
   g_object_unref(sag);
 
-  GMenu *menu = _selection_menu(!whole, group, skip);
+  GMenu *menu = _selection_menu(!whole, group);
   darktable.gui->active_popover_menu = dt_gui_popover_menu_from_model(anchor, menu);
   g_object_unref(menu);
   gtk_popover_popup(GTK_POPOVER(darktable.gui->active_popover_menu));
@@ -18709,8 +18709,7 @@ static void _selection_actions_sync(dt_iop_module_t *module)
                          : dt_develop_blend_mask_locked(module->blend_params)
                            ? _("the mask is locked")
                            : NULL;
-  int skip = -1;
-  const gboolean composable = any && _restructure_skip(module, pt, id, group, &skip);
+  const gboolean composable = any && _restructurable(module, pt, id, group);
   const char *compose_tip = NULL, *delete_tip = NULL;
   if(!any)
     compose_tip = delete_tip = inactive;
@@ -20114,7 +20113,6 @@ void dt_iop_gui_init_blending(GtkWidget *iopw,
 
     bd->masks_refine_scope_kind = REFINE_SCOPE_GLOBAL;
     bd->masks_refine_scope_formid = INVALID_MASKID;
-    bd->canvas_hovered_formid = INVALID_MASKID;
 
     // relocatable_box holds the "blend mask" header (gbox) plus everything
     // below it, and is the unit that dt_iop_gui_blend_masks_panel_relocate() moves between

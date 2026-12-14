@@ -21,13 +21,14 @@
 #include <stddef.h>
 #include <math.h>
 #include <stdint.h>
-#include "common/sse.h"		// also includes darktable.h
+#include "common/darktable.h"
 
 #define LUT_ELEM 512 // gamut LUT number of elements:
 
 #define DT_MEGA 1048576lu
 
 #define NORM_MIN 1.52587890625e-05f // norm can't be < to 2^(-16)
+#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3, as in data/kernels/common.h
 
 // select speed vs accuracy tradeoff
 // supported values for EXP_POLY_DEGREE are 4 and 5
@@ -66,6 +67,8 @@
 #ifndef M_PI_4f
 #define M_PI_4f 0.78539816339744830962f
 #endif
+
+#define INVERSE_SQRT_3 0.5773502691896258f
 
 // clip channel value to be between 0 and 1
 // NaN-safe: NaN compares false and will result in 0.0
@@ -141,7 +144,29 @@ static inline float mixf(const float x,
                          const float y,
                          const float a)
 {
-  return DT_FMA(y - x, a, x);
+  if(a == 0.0f) return x;
+  if(a == 1.0f) return y;
+  return fmaf(y - x, a, x);
+}
+
+/* Mitchell-Netravali cubic filter weight (B = C = 1/3) at distance t.
+   fma-pinned in the same nesting as dt_mitchell_weight() in
+   data/kernels/common.h, so CPU and OpenCL weights agree bit for bit in
+   files built with -fno-fast-math -ffp-contract=off. */
+static inline float dt_mitchell_weight(const float t)
+{
+  const float B = 1.0f / 3.0f, C = 1.0f / 3.0f;
+  const float x = fabsf(t);
+  if(x < 1.0f)
+    return (1.0f / 6.0f)
+           * fmaf((12.0f - 9.0f * B - 6.0f * C) * x * x, x,
+                  fmaf((-18.0f + 12.0f * B + 6.0f * C) * x, x, (6.0f - 2.0f * B)));
+  else if(x < 2.0f)
+    return (1.0f / 6.0f)
+           * fmaf((-B - 6.0f * C) * x * x, x,
+                  fmaf((6.0f * B + 30.0f * C) * x, x,
+                       fmaf((-12.0f * B - 48.0f * C), x, (8.0f * B + 24.0f * C))));
+  return 0.0f;
 }
 
 // Kahan summation algorithm
@@ -156,7 +181,7 @@ static inline float Kahan_sum(const float m,
    return t2;
 }
 
-static inline float _radius_hypotf(const float x, const float y)
+static inline float hypotf_refined(const float x, const float y)
 {
   /*
   This would be the CPU equivalent fro OpenCL code.
@@ -403,7 +428,6 @@ union float_int {
 /* _DARKTABLE_RELEASE allows some precision loss for performance making
    sure this matches OpenCL fast vs normal mode to keep differences small.
 */
-#ifdef _DARKTABLE_RELEASE
 
 // a faster, vectorizable version of hypotf() when we know that there
 // won't be overflow, NaNs or infinities. Looses some precision for very small inputs
@@ -413,27 +437,23 @@ static inline float dt_fast_hypotf(const float x, const float y)
   return sqrtf(x * x + y * y);
 }
 
-#else
-
-static inline float dt_fast_hypotf(const float x, const float y)
-{
-  return hypotf(x, y);
-}
-
-#endif
-
 static inline float scharr_gradient(const float *p, const int w)
 {
-  const float gx = 47.0f / 255.0f * (p[-w-1] - p[-w+1] + p[w-1]  - p[w+1])
-                + 162.0f / 255.0f * (p[-1] - p[1]);
-  const float gy = 47.0f / 255.0f * (p[-w-1] - p[w-1]  + p[-w+1] - p[w+1])
-                + 162.0f / 255.0f * (p[-w] - p[w]);
-  return dt_fast_hypotf(gx, gy);
+  /** Use these as the compiler folding precision depends on math compiler flags
+      and might not be exact.
+      c47 = 47.0f / 255.0f, c162 = 162.0f / 255.0f
+  */
+  const float c47  = 0x1.79797ap-3f;
+  const float c162 = 0x1.454546p-1f;
+  const float gx = c47 * (p[-w-1] - p[-w+1] + p[w-1]  - p[w+1])
+                + c162 * (p[-1] - p[1]);
+  const float gy = c47 * (p[-w-1] - p[w-1]  + p[-w+1] - p[w+1])
+                + c162 * (p[-w] - p[w]);
+  return sqrt(gx * gx + gy * gy);
 }
 
 // fast approximation of expf()
-/****** if you change this function, you need to make the same change
- * in data/kernels/{basecurve,basic}.cl ***/
+// Note: if you change this function, you need to make the same change in data/kernels/common.h
 DT_OMP_DECLARE_SIMD()
 static inline float dt_fast_expf(const float x)
 {
@@ -486,24 +506,16 @@ static inline void dt_vector_min(dt_aligned_pixel_t min,
                                  const dt_aligned_pixel_t v1,
                                  const dt_aligned_pixel_t v2)
 {
-#ifdef __SSE__
-  *((__m128*)min) = _mm_min_ps(*((__m128*)v1), *((__m128*)v2));
-#else
   for_four_channels(c)
     min[c] = MIN(v1[c], v2[c]);
-#endif
 }
 
 static inline void dt_vector_max(dt_aligned_pixel_t max,
                                  const dt_aligned_pixel_t v1,
                                  const dt_aligned_pixel_t v2)
 {
-#ifdef __SSE__
-  *((__m128*)max) = _mm_max_ps(*((__m128*)v1), *((__m128*)v2));
-#else
   for_four_channels(c)
     max[c] = MAX(v1[c], v2[c]);
-#endif
 }
 
 static inline void dt_vector_max_nan(dt_aligned_pixel_t max,
@@ -517,15 +529,9 @@ static inline void dt_vector_max_nan(dt_aligned_pixel_t max,
 static inline void dt_vector_round(const dt_aligned_pixel_t input,
                                    dt_aligned_pixel_t rounded)
 {
-  // unfortunately, casting to int truncates toward zero, so we need
-  // to use an SSE intrinsic to make the compiler convert with
-  // rounding instead
-#ifdef __SSE2__
-  *((__m128*)rounded) = _mm_cvtepi32_ps(_mm_cvtps_epi32(*((__m128*)input)));
-#else
+  // rintf() rounds to nearest even like cvtps2dq and vectorizes to roundps with SSE4.1
   for_four_channels(c)
-    rounded[c] = roundf(input[c]);
-#endif
+    rounded[c] = rintf(input[c]);
 }
 
 // plain auto-vectorizing C implementation of _mm_log2_ps from sse.h
@@ -793,11 +799,7 @@ static inline void dt_vector_sin(const dt_aligned_pixel_t arg,
                                  dt_aligned_pixel_t sine)
 {
   static const dt_aligned_pixel_t pi = { M_PI_F, M_PI_F, M_PI_F, M_PI_F };
-  static const dt_aligned_pixel_t a
-    = { 4 / (M_PI_F * M_PI_F),
-        4 / (M_PI_F * M_PI_F),
-        4 / (M_PI_F * M_PI_F),
-        4 / (M_PI_F * M_PI_F) };
+  static const dt_aligned_pixel_t a = { 0x1.9f02f4p-2f, 0x1.9f02f4p-2f, 0x1.9f02f4p-2f, 0x1.9f02f4p-2f }; // each 4 / (M_PI_F * M_PI_F),
   static const dt_aligned_pixel_t p = { 0.225f,  0.225f, 0.225f, 0.225f };
   static const dt_aligned_pixel_t one = { 1.0f, 1.0f, 1.0f, 1.0f };
 

@@ -117,7 +117,7 @@ static void _simplex(const int x, const int y, const float4 p, global const floa
                    + (i + 2) * position[i] * prm[PRM_SCALE + i]);
   elevated[0] = elevated[1] + 2 * position[0] * prm[PRM_SCALE];
 
-  const float scale = 1.0f / (PL_D + 1);
+  const float scale = dtcl_recip(PL_D + 1);
   for(int i = 0; i <= PL_D; i++)
   {
     const float v = elevated[i] * scale;
@@ -257,7 +257,7 @@ permutohedral_insert(read_only image2d_t in, global uint *slots, global uint *ke
 
   int vk[(PL_D + 1) * PL_D];
   float w[PL_D + 1];
-  _simplex(x, y, read_imagef(in, sampleri, (int2)(x, y)), prm, vk, w);
+  _simplex(x, y, readpixel(in, x, y), prm, vk, w);
   for(int r = 0; r <= PL_D; r++)
     _insert(vk + r * PL_D, slots, keys, counters, capacity, max_entries, round);
 }
@@ -271,7 +271,7 @@ permutohedral_splat(read_only image2d_t in, global const uint *slots, global con
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
 
-  const float4 p = read_imagef(in, sampleri, (int2)(x, y));
+  const float4 p = readpixel(in, x, y);
   int vk[(PL_D + 1) * PL_D];
   float w[PL_D + 1];
   _simplex(x, y, p, prm, vk, w);
@@ -348,14 +348,17 @@ permutohedral_slice(read_only image2d_t in, write_only image2d_t out, global con
 
   int vk[(PL_D + 1) * PL_D];
   float w[PL_D + 1];
-  _simplex(x, y, read_imagef(in, sampleri, (int2)(x, y)), prm, vk, w);
+  _simplex(x, y, readpixel(in, x, y), prm, vk, w);
   float4 col = (float4)(0.0f);
   for(int r = 0; r <= PL_D; r++)
   {
     const int e = _find(vk + r * PL_D, slots, keys, capacity, entries);
     if(e >= 0) col += w[r] * _value(values, e);
   }
-  write_imagef(out, (int2)(x, y), (float4)(col.xyz / col.w, 1.0f));
+  col.x = fp32_div(col.x, col.w);
+  col.y = fp32_div(col.y, col.w);
+  col.z = fp32_div(col.z, col.w);
+  write_imagef(out, (int2)(x, y), (float4)(col.xyz, 1.0f));
 }
 
 // the direct stamp of process() for radii up to MAX_DIRECT_STAMP_RADIUS:
@@ -369,7 +372,7 @@ bilateral_direct(read_only image2d_t in, write_only image2d_t out, global const 
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
 
-  const float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
+  const float4 pixel = readpixel(in, x, y);
   if(y < rad || y >= height - rad || x < rad || x >= width - rad)
   {
     write_imagef(out, (int2)(x, y), pixel);
@@ -383,7 +386,7 @@ bilateral_direct(read_only image2d_t in, write_only image2d_t out, global const 
   {
     for(int k = -rad; k <= rad; k++)
     {
-      const float4 inp = read_imagef(in, sampleri, (int2)(x + k, y + l));
+      const float4 inp = readpixel(in, x + k, y + l);
       const float4 chandiff = (pixel - inp) * (pixel - inp) * isig2col;
       const float diff = chandiff.x + chandiff.y + chandiff.z;
       const float pix_weight = weights[(l + rad) * wd + k + rad] * exp(-diff);
@@ -391,5 +394,5 @@ bilateral_direct(read_only image2d_t in, write_only image2d_t out, global const 
       sumw += pix_weight;
     }
   }
-  write_imagef(out, (int2)(x, y), res / sumw);
+  write_imagef(out, (int2)(x, y), fp32_div_4(res, (float4)sumw));
 }

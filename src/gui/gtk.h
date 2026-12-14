@@ -463,6 +463,9 @@ gboolean dt_ui_panel_ancestor(const struct dt_ui_t *ui,
 GtkWidget *dt_ui_center(const struct dt_ui_t *ui);
 GtkWidget *dt_ui_center_base(const struct dt_ui_t *ui);
 GtkWidget *dt_ui_snapshot(const struct dt_ui_t *ui);
+/** \brief is the pointer over the center view, or over a widget on it that
+    passes its motion on to it */
+gboolean dt_ui_pointer_on_canvas(const struct dt_ui_t *ui);
 /** \brief get the main window widget */
 GtkWidget *dt_ui_main_window(const struct dt_ui_t *ui);
 /** \brief get the thumb table */
@@ -512,6 +515,10 @@ void dt_ui_flexi_panel_set_idle(struct dt_ui_t *ui, const char *text);
 /** \brief which edge the panel is on now, which can differ from the stored
     preference: anything mirroring the panel's own chrome follows this */
 gboolean dt_ui_flexi_panel_is_right(struct dt_ui_t *ui);
+/** \brief how far into the canvas, from its left and right edges, the panel
+    and the edge bands that reveal it reach: a press there goes to them, not
+    to the canvas, so a canvas control left there is out of reach */
+void dt_ui_flexi_panel_get_cover(struct dt_ui_t *ui, int *left, int *right);
 /** \brief re-read "plugins/darkroom/masks/show_panel_handle" and resize/repaint
     the panel's resize-and-collapse handle to match, so the option applies
     without a view reopen */
@@ -1040,6 +1047,11 @@ GtkWidget *dt_gui_popover_menu_from_model_full(GtkWidget *parent,
                                                GMenu *menu,
                                                dt_gui_popover_tooltip_factory_t tooltip_factory,
                                                gpointer tooltip_user_data);
+// give a menu item an icon drawn by `paint`, which the popover menu
+// functions above draw straight into the item's button. Unlike a pixbuf
+// passed to g_menu_item_set_icon(), it is never encoded to PNG and decoded
+// again. GTK3 only: the GTK4 branch shows no such icon yet
+void dt_gui_menu_item_set_paint_icon(GMenuItem *item, DTGTKCairoPaintIconFunc paint);
 
 
 #if !defined(__cplusplus)

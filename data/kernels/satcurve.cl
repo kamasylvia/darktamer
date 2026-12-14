@@ -22,10 +22,10 @@
 // periodic lookup in the hue-indexed gamut LUT; mirrors satcurve_lookup_gamut() on CPU
 static inline float satcurve_lookup_gamut_cl(global const float *const gamut_lut, const float h)
 {
-  const float position = (h + M_PI_F) * (float)LUT_ELEM / (2.0f * M_PI_F);
+  const float position = fp32_div((h + M_PI_F) * (float)LUT_ELEM, DT_2PI_F);
   const float position_floor = floor(position);
-  const int bin0 = ((int)position_floor) % LUT_ELEM;
-  const int bin1 = (bin0 + 1) % LUT_ELEM;
+  const int bin0 = (int)floor(position) & (LUT_ELEM - 1);
+  const int bin1 = (bin0 + 1) & (LUT_ELEM - 1);
   const float f = position - position_floor;
   return gamut_lut[bin0] * (1.f - f) + gamut_lut[bin1] * f;
 }
@@ -101,7 +101,7 @@ static inline float satcurve_ucs_gamut_saturation_cl(const float J, const float 
                                                      global const float *const gamut_lut)
 {
   const float max_colorfulness = fmax(satcurve_lookup_gamut_cl(gamut_lut, h), FLT_MIN);
-  const float max_chroma = 15.932993652962535f * dtcl_pow(J / L_white, 0.6523997524738018f) * dtcl_pow(max_colorfulness, 0.6007557017508491f) / L_white;
+  const float max_chroma = fp32_div((15.932993652962535f * dtcl_pow(J / L_white, 0.6523997524738018f)) * dtcl_pow(max_colorfulness, 0.6007557017508491f), L_white);
 
   const float4 JCH_gamut_boundary = {J, max_chroma, h, 0.f};
   const float4 HSB_gamut_boundary = dt_UCS_JCH_to_HSB(JCH_gamut_boundary);
@@ -236,7 +236,7 @@ satcurvergb(read_only image2d_t in, write_only image2d_t out,
     const float Jz = fmax(jab.x, 0.f);
     const float Cz = hypot(jab.y, jab.z);
     const float h = atan2(jab.z, jab.y);
-    const float ch = dtcl_cos(h), sh = dtcl_sin(h);
+    const float ch = cos(h), sh = sin(h);
     const float gamut = fmax(satcurve_lookup_gamut_cl(gamut_lut, h), FLT_MIN);
     const float raw_s_in = (Jz > 0.f ? Cz / Jz : 0.f) / gamut;
 
@@ -256,7 +256,7 @@ satcurvergb(read_only image2d_t in, write_only image2d_t out,
     const float s_out = satcurve_soft_clip_cl(fmax(s_in_sat * sat_factor, 0.f), 0.8f, 1.f) * gamut;
 
     const float r = hypot(Jz, Cz);
-    const float inv_norm = 1.f / sqrt(1.f + s_out * s_out);
+    const float inv_norm = dtcl_recip(sqrt_refined(1.f + s_out * s_out));
 
     float Jz_tmp = r * inv_norm;
     float Cz_tmp = clip_jz_chroma_cl(Jz_tmp, r * s_out * inv_norm, ch, sh);
@@ -296,7 +296,7 @@ satcurve_mask(read_only image2d_t in, write_only image2d_t out,
   const float s_in_norm = satcurve_s_in_norm_cl(pix_in, matrix_in, gamut_lut, formula, L_white);
 
   // white at t = 0, magenta {0.5, 0.0, 0.5} at t = 1
-  const float t = sqrt(clamp(s_in_norm, 0.f, 1.f));
+  const float t = sqrt_refined(clamp(s_in_norm, 0.f, 1.f));
   float4 pixout = {1.0f - 0.5f * t, 1.0f - t, 1.0f - 0.5f * t, pix_in.w};
 
   write_imagef(out, (int2)(x, y), pixout);
@@ -339,15 +339,15 @@ satcurve_prepare_perceptual_guide(read_only image2d_t in, write_only image2d_t o
   const float4 xyz = matrix_product_float4(rgb, matrix_in);
   const float4 xyY = dt_D65_XYZ_to_xyY(xyz);
   const float4 JCH = xyY_to_dt_UCS_JCH(xyY, L_white);
-  const float4 guide = (float4)(JCH.x / fmax(L_white, 1e-6f),
-                                JCH.y * dtcl_cos(JCH.z) / fmax(L_white, 1e-6f),
-                                JCH.y * dtcl_sin(JCH.z) / fmax(L_white, 1e-6f), 0.f);
+  const float4 guide = (float4)(fp32_div(JCH.x, fmax(L_white, 1e-6f)),
+                                fp32_div(JCH.y * cos(JCH.z), fmax(L_white, 1e-6f)),
+                                fp32_div(JCH.y * sin(JCH.z), fmax(L_white, 1e-6f)), 0.f);
   write_imagef(out, (int2)(x, y), guide);
 }
 
 static inline float smoothstep01_cl(const float edge0, const float edge1, const float x)
 {
-  const float t = clamp((x - edge0) / fmax(edge1 - edge0, 1e-6f), 0.0f, 1.0f);
+  const float t = clipf((x - edge0) / fmax(edge1 - edge0, 1e-6f));
   return t * t * (3.0f - 2.0f * t);
 }
 
@@ -377,8 +377,8 @@ satcurve_prepare_filter_confidence(read_only image2d_t raw, read_only image2d_t 
       residual_energy += residual * residual;
       edge_energy += dot(delta, delta);
     }
-  residual_energy /= 9.f;
-  edge_energy /= 27.f;
+  residual_energy = fp32_div(residual_energy, 9.f);
+  edge_energy = fp32_div(edge_energy, 27.f);
   const float noisy = smoothstep(0.0005f, 0.01f, residual_energy);
   const float edge_safe = 1.f - smoothstep(0.0005f, 0.01f, edge_energy);
   const float conf = noisy * edge_safe;
@@ -412,7 +412,7 @@ satcurve_mask_from_control(read_only image2d_t raw, read_only image2d_t filtered
   const float weight = neutral_w * noise_w;
 
   const float value = clamp(raw_value + weight * (filtered_value - raw_value), 0.f, 1.f);
-  const float t = sqrt(value);
+  const float t = sqrt_refined(value);
   const float4 pixel = Areadpixel(in, x, y);
   write_imagef(out, (int2)(x, y), (float4)(1.f - .5f * t, 1.f - t, 1.f - .5f * t, pixel.w));
 }

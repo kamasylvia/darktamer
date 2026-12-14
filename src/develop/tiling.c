@@ -72,15 +72,26 @@ static inline int _align_close(const int n, const int a)
 }
 
 /*
-  _maximum_number_tiles is the assumed maximum sane number of tiles
-  if during tiling this number is exceeded darktable assumes that tiling is not possible and falls back
+  _maximum_number_tiles is the assumed maximum sane number of tiles for CPU processing.
+  If this number of tiles is exceeded, darktable assumes that tiling is not possible and falls back
   to untiled processing - with all system memory limits taking full effect.
   For huge images like stitched panos the user might choose resourcelevel="unrestricted", in that
-  case the allowed number of tiles is practically unlimited
+  case the allowed number of tiles is practically unlimited unless you encounter a oom system kill.
 */
 static inline int _maximum_number_tiles()
 {
   return (darktable.dtresources.level == 3) ? 0x40000000 : 10000;
+}
+
+/** allowed number of tiles for OpenCL processing
+    FIXME it might be worth to refine this depending on device limitations and tiling mode.
+    The allowed number of tiles seems to be on the very high side but keep in mind:
+    - for cl_roi mode there will be many skipped tiles after area refinement
+    - this is just a last safety belt, checks for overtiling can't be done here.
+*/
+static inline int _maximum_number_tiles_cl(const int devid, const gboolean ptp_mode)
+{
+  return 5000;
 }
 
 static inline void _print_roi(const dt_iop_roi_t *roi, const char *label)
@@ -1281,7 +1292,7 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   const int tiles_y = height < roi_in->height ? ceilf(roi_in->height / (float)tile_ht) : 1;
 
   /* sanity check: don't run wild on too many tiles */
-  if(tiles_x * tiles_y > _maximum_number_tiles())
+  if(tiles_x * tiles_y > _maximum_number_tiles_cl(devid, TRUE))
   {
     dt_print(DT_DEBUG_TILING,
              "[default_process_tiling_cl_ptp] [%s] aborted tiling for module '%s%s'. "
@@ -1531,7 +1542,7 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
                   : 1;
 
   /* sanity check: don't run wild on too many tiles */
-  if(tiles_x * tiles_y > _maximum_number_tiles())
+  if(tiles_x * tiles_y > _maximum_number_tiles_cl(devid, FALSE))
   {
     dt_print(DT_DEBUG_TILING,
              "[default_process_tiling_cl_roi] [%s] aborted tiling for module '%s%s'. too many tiles: %dx%d",
@@ -1786,10 +1797,12 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
   const int64_t per_line = (ibpp + obpp) * width * tiling->factor;
   const int tile_height = MIN(_align_up((int)(avail / per_line), aligner), height);
   const int valid_rows = tile_height - 2*border;
-  if(valid_rows < 1) // should never happen - just make sure, see dt_opencl_image_fits_device()
+  // a single tile covers the whole image and needs no border rows
+  if(valid_rows < 1 && tile_height < height) // see dt_opencl_image_fits_device()
     return DT_OPENCL_PROCESS_CL;
 
-  const int num_tiles = (height + valid_rows - 1) / valid_rows;
+  // the first and the last tile end at the image, where they need no border
+  const int num_tiles = tile_height >= height ? 1 : (height - 2*border + valid_rows - 1) / valid_rows;
   dt_print_pipe(DT_DEBUG_TILING,
     "  fast tiling", pipe, module, devid, roi, NULL,
     "tavail=%dMB tiles=%d validrows=%d border=%d perline=%dKB",
@@ -1808,9 +1821,9 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
   for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
   dt_aligned_pixel_t processed_maximum_new = { 1.0f, 1.0f, 1.0f, 1.0f };
 
+  int group = 0;
   for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
   {
-    const int group = tile_nr * valid_rows ;
     // every tile has the height of t_in and t_out, so the last one starts
     // earlier. A shorter tile leaves rows of the previous tile below its
     // roi, which kernels reading past the roi through a clamping sampler
@@ -1819,7 +1832,8 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
     const int last_in = first_in + tile_height;
     const int t_rows = tile_height;
     const int first_out = group - first_in;
-    const int out_height = MIN(valid_rows, height - group);
+    const int last_out = last_in >= height ? height : last_in - border;
+    const int out_height = last_out - group;
 
     if(out_height > 0)
     {
@@ -1855,6 +1869,7 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
       err = dt_opencl_enqueue_copy_image(devid, t_out, (cl_mem)cl_out, tsrc, odest, oarea);
       if(err != CL_SUCCESS) goto finish;
     }
+    group = last_out;
   }
   for_four_channels(k)
     pipe->dsc.processed_maximum[k] = processed_maximum_new[k];

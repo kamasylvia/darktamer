@@ -79,17 +79,17 @@ static inline void _agx_compress_into_gamut(float4 *pixel)
 
   float4 opponent_rgb = max_rgb - (*pixel);
   const float opponent_y = opponent_rgb.x * luminance_coeffs[0] + opponent_rgb.y * luminance_coeffs[1] + opponent_rgb.z * luminance_coeffs[2];
-  const float max_opponent = fmax(opponent_rgb.x, fmax(opponent_rgb.y, opponent_rgb.z));
+  const float max_opponent = fmax3(opponent_rgb);
   const float y_compensate_negative = max_opponent - opponent_y + input_y;
 
   const float min_rgb = fmin(pixel->x, fmin(pixel->y, pixel->z));
   const float offset = fmax(-min_rgb, 0.0f);
   float4 rgb_offset = (*pixel) + (float4)(offset, offset, offset, 0.0f);
 
-  const float max_of_rgb_offset = fmax(rgb_offset.x, fmax(rgb_offset.y, rgb_offset.z));
+  const float max_of_rgb_offset = fmax3(rgb_offset);
   float4 opponent_rgb_offset = max_of_rgb_offset - rgb_offset;
 
-  const float max_inverse_rgb_offset = fmax(opponent_rgb_offset.x, fmax(opponent_rgb_offset.y, opponent_rgb_offset.z));
+  const float max_inverse_rgb_offset = fmax3(opponent_rgb_offset);
   const float y_inverse_rgb_offset = opponent_rgb_offset.x * luminance_coeffs[0] + opponent_rgb_offset.y * luminance_coeffs[1] + opponent_rgb_offset.z * luminance_coeffs[2];
   float y_new = rgb_offset.x * luminance_coeffs[0] + rgb_offset.y * luminance_coeffs[1] + rgb_offset.z * luminance_coeffs[2];
   y_new = max_inverse_rgb_offset - y_inverse_rgb_offset + y_new;
@@ -150,7 +150,7 @@ static inline float _agx_apply_slope_offset(const float x, const float slope, co
 {
   const float m = fp32_div(slope, 1.0f + offset);
   const float b = offset * m;
-  return m * x + b;
+  return fma(m, x, b);
 }
 
 static inline float _agx_luminance_from_matrix(const float4 pixel, constant float *rendering_to_xyz)
@@ -192,11 +192,11 @@ static inline float _agx_lerp_hue(const float original_hue, const float processe
 // see _hdr_darken() in agx.c
 static inline float _agx_hdr_darken(const float x, const dt_iop_agx_hdr_params_t *hdr)
 {
-    const float log_x = clamp(1.0f - dtcl_log2(fmax(x, 1e-12f)) / hdr->log_min, 0.0f, 1.0f);
+    const float log_x = clipf(1.0f - fp32_div(dtcl_log2(fmax(x, 1e-12f)), hdr->log_min));
     const float u = log_x - hdr->pivot_x;
     const float log_y = u < 0.0f
         ? _agx_scaled_sigmoid(log_x, hdr->toe_scale, 1.0f, 3.0f, hdr->pivot_x, hdr->pivot_y)
-        : hdr->pivot_y + hdr->shoulder_scale * u / (hdr->shoulder_scale + u);
+        : hdr->pivot_y + fp32_div(hdr->shoulder_scale * u, hdr->shoulder_scale + u);
     return x > 0.0f ? dtcl_exp2(hdr->log_min * (1.0f - log_y)) : 0.0f;
 }
 

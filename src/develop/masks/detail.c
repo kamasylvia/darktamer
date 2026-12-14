@@ -104,6 +104,12 @@
   hanno@schwalm-bremen.de 21/04/29
 */
 
+#include "common/darktable.h"
+#include "common/gaussian.h"
+#include "common/imagebuf.h"
+#include "common/math.h"
+#include "develop/masks.h"
+
 float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
                                  float *const restrict src,
                                  const int width,
@@ -133,7 +139,7 @@ float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
                     + fmaxf(0.0f, src[4 * idx + 1] * wb[1])
                     + fmaxf(0.0f, src[4 * idx + 2] * wb[2]);
     // add a gamma. sqrtf should make noise variance the same for all image
-    tmp[idx] = sqrtf(val / 3.0f);
+    tmp[idx] = sqrtf(DT_ONE_THIRD *val);
   }
 
   DT_OMP_FOR()
@@ -146,7 +152,7 @@ float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
       const size_t idx = (size_t)irow * width + icol;
 
       const float gradient_magnitude = scharr_gradient(&tmp[idx], width);
-      mask[row * width + col] = CLIP(gradient_magnitude / 16.0f);
+      mask[row * width + col] = CLIP(0.0625f * gradient_magnitude);
     }
   }
   dt_free_align(tmp);

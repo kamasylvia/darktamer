@@ -22,7 +22,7 @@
  *
  * This header is compiled TWICE, by two different compilers, and the two
  * results must agree BIT-FOR-BIT: the grain sampler below runs an
- * accept/reject loop whose exit depends on exact float comparisons, so a
+ * inverse-CDF loop whose exit depends on exact float comparisons, so a
  * one-ULP disagreement between host and device becomes a whole-integer
  * grain-count difference on isolated pixels. It used to live as two
  * hand-synchronised copies (common/spektra_core.h and spektrafilm.cl);
@@ -87,14 +87,22 @@
 #ifdef GRAIN_CL
 typedef uint uint32_t;
 #define floorf floor
-#define sqrtf sqrt
 #define fmaxf fmax
 #define fminf fmin
 #define fmaf fma
+/* OpenCL C allows 2.5 ULP for '/' and 3 ULP for sqrt(), the host rounds both
+   correctly. GRAIN_DIV and GRAIN_SQRT are common.h's fp32_div() and
+   sqrt_refined(), so the including .cl must include common.h first. With
+   DT_OPENCL_FAST both fall back to the plain operation; the sqrt stays
+   sqrt(), never native_sqrt(). */
+#define GRAIN_DIV(a, b) fp32_div((a), (b))
+#define GRAIN_SQRT(x) sqrt_refined(x)
 #else
 #include <math.h>
 #include <stdint.h>
 #pragma STDC FP_CONTRACT OFF
+#define GRAIN_DIV(a, b) ((a) / (b))
+#define GRAIN_SQRT(x) sqrtf(x)
 #endif
 
 #ifndef GRAIN_INLINE
@@ -157,11 +165,27 @@ GRAIN_INLINE float grain_uniform(uint32_t s)
    distinct, well-known odd hash constants (murmur3's c1/c2, Knuth's golden-
    ratio multiplier, and one more), used only to decorrelate the four
    uniform draws from each other. */
+GRAIN_INLINE float grain_irwin_hall4(uint32_t s)
+{
+  return grain_uniform(s) + grain_uniform(s * 2654435761u + 1u) + grain_uniform(s * 2246822519u + 2u)
+         + grain_uniform(s * 3266489917u + 3u);
+}
+
 GRAIN_INLINE float grain_normal(uint32_t s)
 {
-  const float u = grain_uniform(s) + grain_uniform(s * 2654435761u + 1u) + grain_uniform(s * 2246822519u + 2u)
-                  + grain_uniform(s * 3266489917u + 3u);
-  return (u - 2.0f) * 1.7320508f; /* sqrt(3) */
+  return (grain_irwin_hall4(s) - 2.0f) * 1.7320508f; /* sqrt(3) */
+}
+
+/* grain_irwin_hall4_cdf: CDF of the sum of four uniforms, so that
+   grain_irwin_hall4_cdf(grain_irwin_hall4(s)) is uniform on [0,1). For x <= 2 the
+   CDF is (x^4 - 4 max(x-1,0)^4) / 24; the upper half uses the symmetry
+   F(s) = 1 - F(4-s), which keeps the upper tail free of cancellation. */
+GRAIN_INLINE float grain_irwin_hall4_cdf(float s)
+{
+  const float x = fminf(s, 4.0f - s);
+  const float b = fmaxf(x - 1.0f, 0.0f);
+  const float lo = (x * x * x * x - 4.0f * (b * b * b * b)) * (1.0f / 24.0f);
+  return s > 2.0f ? 1.0f - lo : lo;
 }
 
 /* grain_pixel_seed: combine pixel coordinates, a channel/sub-layer index and a
@@ -180,15 +204,21 @@ GRAIN_INLINE uint32_t grain_pixel_seed(uint32_t xi,
 
 /* grain_poisson: one Poisson(lam) draw from a stateless seed.
 
-   Below GRAIN_POISSON_EXACT_MAX the draw is EXACT (Knuth's product-of-uniforms).
-   That threshold is not a quality/speed compromise, it is where the normal
+   Both branches are driven by the same Irwin-Hall sum s of four uniforms: the
+   fast branch reads it as the normal grain_normal() returns, the exact branch
+   maps it through the Irwin-Hall CDF to a uniform u and returns the Poisson
+   quantile at u. Each pixel's draw is therefore monotone in lam and continuous
+   across GRAIN_POISSON_EXACT_MAX, so a small change of lam (exposure, density)
+   shifts the grain value of every pixel slightly instead of drawing a new one.
+
+   Below GRAIN_POISSON_EXACT_MAX the draw is EXACT (inverse CDF). That threshold is not a quality/speed compromise, it is where the normal
    approximation stops being safe: grain_normal is bounded at +-sqrt(12) (Irwin-Hall
    over four uniforms), so lam + sqrt(lam)*grain_normal() can only go negative when
    lam < 12. Above the threshold no clamp is ever needed and the approximation
    is mean- and variance-exact; below it, a normal clamped at zero would bias
    the draw upward in the shadows, which is the whole reason for the exact
-   branch. Cost: the exact branch averages lam+1 hashes (<= 13), the fast
-   branch 4, against 8 for a pair of grain_normal draws. */
+   branch. Cost: 4 hashes in both branches, plus lam+1 multiply-adds on
+   average (<= 13) in the exact one. */
 #define GRAIN_POISSON_EXACT_MAX 12.0f
 
 /* grain_exp2i: 2^k for integer k, produced by writing k into the binary32
@@ -213,9 +243,9 @@ GRAIN_INLINE float grain_exp2i(int k)
    a call to expf()/exp(). The platform exp() is only spec'd to within a few
    ULP (OpenCL C requires just <=3 ULP for exp(), versus basic +,-,* which
    IEEE-754 and the OpenCL spec both require to be correctly rounded), and
-   this value feeds an accept/reject loop in grain_poisson: prod *= grain_uniform(...)
-   until prod <= limit. A few-ULP disagreement between the CPU's expf() and
-   the GPU's exp() only rarely lands close enough to prod to matter, but
+   this value starts the inverse-CDF loop in grain_poisson, which sums terms
+   into cdf until u <= cdf. A few-ULP disagreement between the CPU's expf() and
+   the GPU's exp() only rarely lands close enough to u to matter, but
    when it does, the loop exits one iteration earlier or later and the
    sampled grain count is off by a whole integer -- a real, visible
    per-pixel difference from an invisible input difference. Every op used
@@ -250,9 +280,9 @@ GRAIN_INLINE float grain_exp_neg(float lam)
    defined in terms of these rather than the platform exp2f/log2f, which
    OpenCL specifies only to <=3 ULP while glibc rounds correctly: that slack
    lands in the film density arriving at grain_layer_particle, and grain_poisson's
-   accept/reject loop turns a one-ULP density difference into a
-   whole-integer grain count difference wherever a partial product happens
-   to sit near limit. The result is isolated pixels, scattered evenly and
+   inverse-CDF loop turns a one-ULP density difference into a
+   whole-integer grain count difference wherever a partial sum happens
+   to sit near u. The result is isolated pixels, scattered evenly and
    uncorrelated with image structure, each off by a full grain quantum
    rather than by a rounding.
 
@@ -296,7 +326,7 @@ GRAIN_INLINE float grain_log2f(float x)
   float m = v.f;
 #endif
   if(m > 1.41421356f) { m *= 0.5f; e += 1; }
-  const float s = (m - 1.0f) / (m + 1.0f);
+  const float s = GRAIN_DIV(m - 1.0f, m + 1.0f);
   const float s2 = s * s;
   float p = 0.222222224f;        /* 2/9 */
   p = fmaf(p, s2, 0.285714298f); /* 2/7 */
@@ -310,25 +340,32 @@ GRAIN_INLINE float grain_poisson(float lam,
                                 uint32_t seed)
 {
   if(lam <= 0.0f) return 0.0f;
+  const float s = grain_irwin_hall4(seed);
   if(lam < GRAIN_POISSON_EXACT_MAX)
   {
-    const float limit = grain_exp_neg(lam);
-    float prod = 1.0f;
+    /* stops at the first k with u <= CDF(k), or once the terms no longer
+       change cdf (u in the last float steps below 1) */
+    const float u = grain_irwin_hall4_cdf(s);
+    float p = grain_exp_neg(lam);
+    float cdf = p;
     int k = 0;
-    do
+    while(u > cdf)
     {
-      prod *= grain_uniform(seed + (uint32_t)k * 0x9e3779b9u);
+      p *= GRAIN_DIV(lam, (float)(k + 1));
+      const float next = cdf + p;
+      if(next == cdf) break;
+      cdf = next;
       k++;
-    } while(prod > limit && k < 64);
-    return (float)(k - 1);
+    }
+    return (float)k;
   }
-  /* Plain sqrt(), never native_sqrt(): this branch must reproduce the host's
+  /* GRAIN_SQRT, never native_sqrt(): this branch must reproduce the host's
      sqrtf(lam) bit-for-bit (see the grain_exp_neg comment above on why
      exactness here matters) -- native_sqrt has no accuracy guarantee at all
-     and commonly maps to a low-precision hardware rsqrt, which was
-     decorrelating the two renders' grain for every pixel landing in this
-     branch (lam >= GRAIN_POISSON_EXACT_MAX). */
-  return fmaf(sqrtf(lam), grain_normal(seed), lam);
+     and commonly maps to a low-precision hardware rsqrt, which decorrelates
+     the two renders' grain for every pixel landing in this branch
+     (lam >= GRAIN_POISSON_EXACT_MAX). */
+  return fmaf(GRAIN_SQRT(lam), (s - 2.0f) * 1.7320508f, lam); /* sqrt(3) */
 }
 
 /* grain_layer_particle: draw the developed density of one emulsion layer.
@@ -350,20 +387,21 @@ GRAIN_INLINE float grain_layer_particle(float density,
                                        float unif,
                                        uint32_t seed)
 {
-  const float p = grain_clampf(density / dmax, 1e-6f, 1.0f - 1e-6f);
+  const float p = grain_clampf(GRAIN_DIV(density, dmax), 1e-6f, 1.0f - 1e-6f);
   /* A sub-layer that carries no density has dmax and npart both zero, making
      this 0/0. The clamp above already absorbs a non-finite ratio (fmaxf
      returns the non-NaN operand), but this divide has no such guard and its
      NaN would reach the returned sample and from there the density buffer. */
-  const float od = dmax / fmaxf(npart, 1e-9f);
+  const float od = GRAIN_DIV(dmax, fmaxf(npart, 1e-9f));
   const float sat = fmaf(-(p * unif), 1.0f - 1e-6f, 1.0f);
-  return grain_poisson(npart * p / sat, seed * 0x9e3779b9u + 1u) * od * sat;
+  return grain_poisson(GRAIN_DIV(npart * p, sat), seed * 0x9e3779b9u + 1u) * od * sat;
 }
 
 #ifdef GRAIN_CL
 #undef floorf
-#undef sqrtf
 #undef fmaxf
 #undef fminf
 #undef fmaf
 #endif
+#undef GRAIN_DIV
+#undef GRAIN_SQRT

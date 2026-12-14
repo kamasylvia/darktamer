@@ -51,6 +51,8 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
 #endif
 
 #define DT_2PI_F 6.28318530717958647693f
+#define INVERSE_SQRT_3 0.5773502691896258f
+#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3, as in src/common/math.h
 
 #define LUT_ELEM 512 // gamut LUT number of elements:
 
@@ -59,51 +61,310 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
 #define BLUE 2
 #define ALPHA 3
 
-#if(defined(__FAST_RELAXED_MATH__) && __FAST_RELAXED_MATH__ == 1)
-  #define dtcl_sin(A) native_sin(A)
-  #define dtcl_cos(A) native_cos(A)
+/** By default we ensure FP_CONTRACT OFF and only enable it
+    if there is a good reasons to do so because of the algorithm
+    inside the kernel source.
+    For minimal OpenCL vs CPU diffs we might want to match both.
+*/
+#pragma OPENCL FP_CONTRACT OFF
+
+static inline float precise_div(const float a, const float b)
+{
+  /** OpenCL accepts an error of 2.5 for a default division, full IEEE precision
+      can be enforced wit a global compiler flag but that is not supported on all
+      drivers/platforms.
+      As almost all platforms support fma() we can use Newton-Raphson refinement
+      of the quotient for precise results.
+      (See OpenCL manuals like from nvidia, amd ... they use such code)
+      Also rawprepare uses this already.
+
+      Note after code refinement (copilot):
+      0x1p-64f and 0x1p64f are 2^-64 and 2^64. Restricting a, b, and the quotient
+      to this range keeps them well away from FP32 overflow and the
+      normal/subnormal boundaries.
+      0x1p-10f is 2^-10, or about 0.098%. Since e = 1 − b*y, it measures the
+      relative error of the reciprocal seed.
+      In exact arithmetic, the Newton step squares that error: 2⁻¹⁰ becomes 2⁻²⁰.
+      The quotient correction reduces the remaining error further, subject to FP32 rounding.      .
+  */
+  const float lo = 0x1p-64f;  // 5.42101086e-20f
+  const float hi = 0x1p64f;   // 1.84467441e19f
+  if(!(fabs(a) >= lo && fabs(a) <= hi &&
+       fabs(b) >= lo && fabs(b) <= hi))
+    return a / b;
+
+  float y = native_recip(b);
+  const float e = fma(-b, y, 1.0f);
+  y = fma(y, e, y);
+  const float q = a * y;
+
+  if(!(fabs(e) <= 0x1p-10f
+     && fabs(q) >= lo && fabs(q) <= hi))
+      return a / b;
+
+  const float r = fma(-b, q, a);
+  return fma(r, y, q);
+}
+
+static inline float4 precise_div_4(const float4 a, const float4 b)
+{
+  const float lo = 0x1p-64f, hi = 0x1p64f;
+  const float4 aa = fabs(a), ab = fabs(b);
+
+  if(all((aa >= lo) & (aa <= hi) & (ab >= lo) & (ab <= hi)))
+  {
+    float4 y = native_recip(b);
+    const float4 e = fma(-b, y, (float4)(1.0f));
+    y = fma(y, e, y);
+    const float4 q = a * y;
+    const float4 aq = fabs(q);
+
+    if(all((fabs(e) <= 0x1p-10f) & (aq >= lo) & (aq <= hi)))
+    {
+      const float4 r = fma(-b, q, a);
+      return fma(r, y, q);
+    }
+  }
+  return (float4)(precise_div(a.x, b.x), precise_div(a.y, b.y), precise_div(a.z, b.z), precise_div(a.w, b.w));
+}
+
+
+#if defined(DT_OPENCL_FAST) && DT_OPENCL_FAST == 1
   #define dtcl_sqrt(A) native_sqrt(A)
   #define dtcl_pow(A,B) native_powr(A,B)
   #define dtcl_exp(A) native_exp(A)
   #define dtcl_log(A) native_log(A)
   #define dtcl_log2(A) native_log2(A)
   #define dtcl_exp2(A) native_exp2(A)
-  #define dtcl_sin(A) native_sin(A)
-  #define dtcl_cos(A) native_cos(A)
-  #define dtcl_exp(A) native_exp(A)
   #define dtcl_exp10(A) native_exp10(A)
   #define dtcl_log10(A) native_log10(A)
-
+  static inline float dtcl_recip(const float b)
+  {
+    return 1.0f / b;
+  }
+  static inline float4 dtcl_recip_4(const float4 b)
+  {
+    return 1.0f / b;
+  }
+  static inline float fp32_div(const float a, const float b)
+  {
+    return a / b;
+  }
+  static inline float4 fp32_div_4(const float4 a, const float4 b)
+  {
+    return a / b;
+  }
+  static inline float cbrt_refined(const float x)
+  {
+    return cbrt(x);
+  }
+  static inline float4 cbrt_refined_4(const float4 x)
+  {
+    return cbrt(x);
+  }
+  static inline float sqrt_refined(const float x)
+  {
+    return sqrt(x);
+  }
+  static inline float4 sqrt_refined_4(const float4 x)
+  {
+    return sqrt(x);
+  }
   static inline float dt_fast_hypot(const float x, const float y)
   {
     return sqrt(x * x + y * y);
   }
-
-  // Allow the compiler to convert a * b + c to fused multiply-add to use hardware acceleration
-  // on compatible platforms
-  #pragma OPENCL FP_CONTRACT ON
+  static inline float hypot_refined(const float x, const float y)
+  {
+    return hypot(x, y);
+  }
 #else
-  #define dtcl_sin(A) sin(A)
-  #define dtcl_cos(A) cos(A)
   #define dtcl_sqrt(A) sqrt(A)
   #define dtcl_pow(A,B) pow(A,B)
   #define dtcl_exp(A) exp(A)
   #define dtcl_log(A) log(A)
   #define dtcl_log2(A) log2(A)
   #define dtcl_exp2(A) exp2(A)
-  #define dtcl_sin(A) sin(A)
-  #define dtcl_cos(A) cos(A)
-  #define dtcl_exp(A) exp(A)
   #define dtcl_exp10(A) exp10(A)
   #define dtcl_log10(A) log10(A)
 
-  static inline float dt_fast_hypot(const float x, const float y)
+/** OpenCL doesn't require full IEEE 754 conformance and defines required precision
+  of math functions mostly noting ulp. Some notes here as a reminder:
+
+  The ULP is defined as follows:
+  If _x_ is a real number that lies between two finite consecutive
+  floating-point numbers _a_ and _b_, without being equal to one of them, then
+  ulp(_x_) = |_b_ - _a_|, otherwise ulp(_x_) is the distance between the two
+  non-equal finite floating-point numbers nearest _x_.
+  Moreover, ulp(NaN) is NaN.
+
+  Addition, subtraction, multiplication, fused multiply-add and conversion
+  between integer and a single precision floating-point format are IEEE 754
+  compliant and are therefore correctly rounded.
+
+  1.0 / x and x / y       2.5 ulp
+  trigonometrics          between 4 and 6 ulp
+  cbrt                    2 ulp
+  sqrt                    3 ulp
+  exp, exp2, exp10, expm1 3 ulp
+  log, log2, log10        3 ulp
+  pow, pown, powr         16 ulp
+  log1p                   2 ulp
+  hypot                   4 ulp
+  mix                     absolute error tolerance of 1e-3
+
+  native_xxx              all are Implementation-defined
+
+  ______________________________________________________________________________
+  In dt we have refined function replacements for higher precision, they all
+  - have a precision of 1 ulp for most arguments, in some cases like nonfinites
+    or expected over/underflows some fallback to non-refined results,
+  - don't ensure correct rounding
+  - come with a performance penalty especially if the device does not provide
+    hardware fma()
+
+  There is the compiler option -cl-fp32-correctly-rounded-divide-sqrt ensuring
+  precise divisions and square roots, but
+  - not all platforms suppport it
+  - it comes with a hefty performance penalty
+  so we use our refined functions at important places and accept the remaining
+  precision of 1 ulp and the not-guaranteed rounding.
+
+  About the darktable OpenCL fast option:
+  When enabled the darktable kernels are compiled for faster runtime code.
+  Most notably, we use the native functions and the original functions are used
+  instead of the precise replacements.
+  We suggest to use the fast variant only on slow/old hardware.
+*/
+
+  static inline float dtcl_recip(const float b)
   {
-    return hypot(x, y);
+    const float lo = 0x1p-64f, hi = 0x1p64f;
+    if(!(fabs(b) >= lo && fabs(b) <= hi))
+      return 1.0f / b;
+
+    float y = native_recip(b);
+    const float e = fma(-b, y, 1.0f);
+    y = fma(y, e, y);
+
+    if(!(fabs(e) <= 0x1p-10f && fabs(y) >= lo && fabs(y) <= hi))
+      return 1.0f / b;
+
+    const float r = fma(-b, y, 1.0f);
+    return fma(r, y, y);
   }
 
-  #pragma OPENCL FP_CONTRACT OFF
+  static inline float4 dtcl_recip_4(const float4 b)
+  {
+    const float lo = 0x1p-64f, hi = 0x1p64f;
+    const float4 ab = fabs(b);
+
+    if(all((ab >= lo) & (ab <= hi)))
+    {
+      float4 y = native_recip(b);
+      const float4 e = fma(-b, y, 1.0f);
+      y = fma(y, e, y);
+
+      if(all(!(fabs(e) <= 0x1p-10f && fabs(y) >= lo && fabs(y) <= hi)))
+        return (float4)1.0f / b;
+
+      const float4 r = fma(-b, y, 1.0f);
+      return fma(r, y, y);
+    }
+    return (float4)(dtcl_recip(b.x), dtcl_recip(b.y), dtcl_recip(b.z), dtcl_recip(b.w));
+  }
+
+  static inline float fp32_div(const float a, const float b)
+  {
+    return precise_div(a, b);
+  }
+
+  static inline float4 fp32_div_4(const float4 a, const float4 b)
+  {
+    return precise_div_4(a, b);
+  }
+
+  // a more precise cbrt() variant.
+  // It uses cbrt(x) as a seed and refines it with one FP32 Newton step.
+  // Avoids the refinement for y==zero or infinite
+  static inline float cbrt_refined(const float x)
+  {
+    const float y = cbrt(x);
+    if(y == 0.0f || isinf(y))
+      return y;
+    const float y2 = y * y;
+    const float y2_err = fma(y, y, -y2);
+    // Compensate for rounding in y * y when computing x - y^3.
+    const float residual = fma(-y, y2_err, fma(-y, y2, x));
+    return y + residual / (3.0f * y2);
+  }
+
+  static inline float4 cbrt_refined_4(const float4 x)
+  {
+    const float4 y = cbrt(x);
+
+    if(all((y != 0.0f) & isfinite(y)))
+    {
+      const float4 y2 = y * y;
+      const float4 y2_err = fma(y, y, -y2);
+      const float4 residual = fma(-y, y2_err, fma(-y, y2, x));
+      return y + residual / (3.0f * y2);
+    }
+
+    return (float4)(cbrt_refined(x.x), cbrt_refined(x.y),
+                    cbrt_refined(x.z), cbrt_refined(x.w));
+  }
+
+  // sqrt(x) refined by one FP32 Newton step on the fma residual
+  static inline float sqrt_refined(const float x)
+  {
+    const float y = sqrt(x);
+    if(!(y > 0.0f) || isinf(y))
+      return y;
+    const float residual = fma(-y, y, x);
+    return fma(residual, fp32_div(0.5f, y), y);
+  }
+
+  static inline float4 sqrt_refined_4(const float4 x)
+  {
+    return (float4)(sqrt_refined(x.x), sqrt_refined(x.y), sqrt_refined(x.z), sqrt_refined(x.w));
+  }
+
+  static inline float hypot_refined(const float x, const float y)
+  {
+    if(!isfinite(x) || !isfinite(y))  // handle exceptions as we do in CPU code
+      return hypot(x, y);
+
+    const float ax = fabs(x), ay = fabs(y);
+    const float a = fmax(ax, ay), b = fmin(ax, ay);
+    if(a == 0.0f)
+      return 0.0f;
+
+    if(a < 0x1p-60f || a > 0x1p60f) // again use the default handling of numerical extremes
+      return hypot(x, y);
+
+    const float aa = a * a;
+    const float bb = b * b;
+    const float s = aa + bb;
+
+    const float e = ((aa - s) + bb) + (fma(a, a, -aa) + fma(b, b, -bb));
+
+    const float h = sqrt(s);
+    const float residual = fma(-h, h, s) + e;
+    return fma(residual, fp32_div(0.5f, h), h);
+  }
+
+  static inline float dt_fast_hypot(const float x, const float y)
+  {
+    return sqrt_refined(x * x + y * y);
+  }
 #endif
+
+static inline float4 dt_fast_hypot_4(const float4 a, const float4 b)
+{
+  return (float4) (dt_fast_hypot(a.x, b.x), dt_fast_hypot(a.y, b.y), dt_fast_hypot(a.z, b.z), dt_fast_hypot(a.w, b.w) );
+}
+
 
 // Kahan summation algorithm
 #define Kahan_sum(m, c, add)        \
@@ -116,47 +377,74 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
 
 static inline float scharr_gradient(global float *in, const int k, const int w)
 {
-  const float gx = 47.0f / 255.0f * (in[k-w-1] - in[k-w+1] + in[k+w-1] - in[k+w+1])
-                + 162.0f / 255.0f * (in[k-1]   - in[k+1]);
-  const float gy = 47.0f / 255.0f * (in[k-w-1] - in[k+w-1] + in[k-w+1] - in[k+w+1])
-                + 162.0f / 255.0f * (in[k-w]   - in[k+w]);
-  return dt_fast_hypot(gx, gy);
-}
-
-static inline float fp32_div(const float a, const float b)
-{
-  /** OpenCL accepts an error of ~2.5 for a default division, full IEEE precision
-      can be enforced wit a global compiler flag but that is not supported on all
-      drivers/platforms.
-      As almost all platforms support fma() we can use Newton-Raphson refinement
-      of the quotient for precise results.
-      (See OpenCL manuals like from nvidia, amd ... they use such code)
-      Also rawprepare uses this already.
+  /** Use these as the compiler folding works depending on the provided division
+      precision and that is only 2.5 ulp according to OpenCL precision specs and
+      might be even worse with fast relaxed math.
+      c47 = 47.0f / 255.0f, c162 = 162.0f / 255.0f
   */
-  float y = native_recip(b);
-  float e = fma(-b, y, 1.0f);
-  y = fma(y, e, y);
-  float q = a * y;
-  float r = fma(-b, q, a);
-  return fma(r, y, q);
+  const float c47  = 0x1.79797ap-3f;
+  const float c162 = 0x1.454546p-1f;
+  const float gx = c47 * (in[k-w-1] - in[k-w+1] + in[k+w-1] - in[k+w+1])
+                + c162 * (in[k-1]   - in[k+1]);
+  const float gy = c47 * (in[k-w-1] - in[k+w-1] + in[k-w+1] - in[k+w+1])
+                + c162 * (in[k-w]   - in[k+w]);
+  return sqrt_refined(gx * gx + gy * gy);
 }
 
-static inline float _radius_hypotf(const float x, const float y)
+static inline float dt_mix(const float x,
+                           const float y,
+                           const float a)
 {
-  const float ax = fabs(x), ay = fabs(y);
-  const float a = fmax(ax, ay), b = fmin(ax, ay);
-  if(a == 0.0f) return 0.0f;
+  if(a == 0.0f) return x;
+  if(a == 1.0f) return y;
+  return fma(y - x, a, x);
+}
 
-  const float aa = a * a;
-  const float bb = b * b;
-  const float s = aa + bb;
+/* Mitchell-Netravali cubic filter weight (B = C = 1/3) at distance t.
+   fma-pinned in the same nesting as dt_mitchell_weight() in
+   src/common/math.h. */
+static inline float dt_mitchell_weight(const float t)
+{
+  const float B = 1.0f / 3.0f, C = 1.0f / 3.0f;
+  const float x = fabs(t);
+  if(x < 1.0f)
+    return (1.0f / 6.0f)
+           * fma((12.0f - 9.0f * B - 6.0f * C) * x * x, x,
+                 fma((-18.0f + 12.0f * B + 6.0f * C) * x, x, (6.0f - 2.0f * B)));
+  else if(x < 2.0f)
+    return (1.0f / 6.0f)
+           * fma((-B - 6.0f * C) * x * x, x,
+                 fma((6.0f * B + 30.0f * C) * x, x,
+                     fma((-12.0f * B - 48.0f * C), x, (8.0f * B + 24.0f * C))));
+  return 0.0f;
+}
 
-  const float e = ((aa - s) + bb)
-                + (fma(a, a, -aa) + fma(b, b, -bb));
+static inline float4 dt_mix4(const float4 x,
+                             const float4 y,
+                             const float a)
+{
+  if(a == 0.0f) return x;
+  if(a == 1.0f) return y;
+  return fma(y - x, (float4)a, x);
+}
 
-  const float h = sqrt(s);
-  const float residual = fma(-h, h, s) + e;
-  return fma(residual, fp32_div(0.5f, h), h);
+static inline float fastlog2(float x)
+{
+  union { float f; unsigned int i; } vx = { x };
+  union { unsigned int i; float f; } mx = { (vx.i & 0x007FFFFF) | 0x3f000000 };
+
+  float y = vx.i;
+
+  y *= 1.1920928955078125e-7f;
+
+  return y - 124.22551499f
+    - 1.498030302f * mx.f
+    - fp32_div(1.72587999f, 0.3520887068f + mx.f);
+}
+
+static inline float fastlog(float x)
+{
+  return M_LN2f * fastlog2(x);
 }
 
 static inline int
@@ -220,7 +508,7 @@ atomic_add_f(
 #endif
 }
 
-float fast_mexp2f(const float x)
+static inline float fast_mexp2f(const float x)
 {
   const float i1 = (float)0x3f800000u; // 2^0
   const float i2 = (float)0x3f000000u; // 2^-1
@@ -273,6 +561,16 @@ static inline float4 clip4(const float4 a)
 static inline float fmax3(const float4 o)
 {
   return fmax(fmax(o.x, o.y), o.z);
+}
+
+static inline float mean3(const float4 o)
+{
+  return (o.x + o.y + o.z) * DT_ONE_THIRD;
+}
+
+static inline float fmin3(const float4 o)
+{
+  return fmin(fmin(o.x, o.y), o.z);
 }
 
 static inline int clip_mirror(int i, const int max)

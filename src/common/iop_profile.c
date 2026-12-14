@@ -34,23 +34,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/** Note : we do not use finite-math-only and fast-math because
- * divisions by zero are not manually avoided in the code
- * fp-contract=fast enables hardware-accelerated Fused Multiply-Add
- * the rest is loop reorganization and vectorization optimization
- **/
-#if defined(__GNUC__)
-#pragma GCC optimize ("unroll-loops", "tree-loop-if-convert", \
-                      "tree-loop-distribution", "no-strict-aliasing", \
-                      "loop-interchange", "loop-nest-optimize", "tree-loop-im", \
-                      "unswitch-loops", "tree-loop-ivcanon", "ira-loop-pressure", \
-                      "split-ivs-in-unroller", "variable-expansion-in-unroller", \
-                      "split-loops", "ivopts", "predictive-commoning",\
-                      "tree-loop-linear", "loop-block", "loop-strip-mine", \
-                      "fp-contract=fast", \
-                      "tree-vectorize")
-#endif
-
 
 static void _mark_as_nonmatrix_profile(dt_iop_order_iccprofile_info_t *const profile_info)
 {
@@ -855,6 +838,19 @@ float dt_ioppr_profile_headroom(const dt_colorspaces_color_profile_type_t type)
     default:
       return 1.0f;
   }
+}
+
+float dt_ioppr_pipe_output_headroom(const struct dt_dev_pixelpipe_t *pipe,
+                                    const dt_colorspaces_color_profile_type_t type)
+{
+  // a screen's headroom is no target for the edit: it grows as the
+  // brightness goes down, to 16 on a dimmed XDR display, and GNOME reports
+  // PQ's nominal 10000 nits. the darkroom renders for no more than the
+  // image's output profile has, so it stays SDR for an SDR output (#23230)
+  const dt_iop_order_iccprofile_info_t *const image = pipe->export_profile_info;
+  const float screen = fminf(pipe->output.image.headroom,
+                             image ? dt_ioppr_profile_headroom(image->type) : 1.0f);
+  return fmaxf(screen, dt_ioppr_profile_headroom(type));
 }
 
 dt_iop_order_iccprofile_info_t *

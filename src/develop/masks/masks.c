@@ -1576,13 +1576,18 @@ static int _root_uses(GHashTable *roots, const dt_mask_id_t fid)
 // same nested group twice, so each reference past the first gets a copy. With
 // `classic_elsewhere`, a classic group another form refers to as well, or a
 // module renders as its mask, gets a copy too, since converting it moves this
-// reference's settings onto it
+// reference's settings onto it. So does such a group already converted, by
+// the mask that renders it being normalized first, when this reference has
+// an opacity or inversion that _fold_nested_refs moves onto it. A copy is
+// whole: with `in_copy`, `grp` is one, and every group in it is copied too,
+// since only shapes link between masks
 static gboolean _unshare_nested(GList **forms,
                                 dt_masks_form_t *grp,
                                 GHashTable *seen,
                                 GHashTable *roots,
                                 const int depth,
-                                const gboolean classic_elsewhere)
+                                const gboolean classic_elsewhere,
+                                const gboolean in_copy)
 {
   if(!grp || !(grp->type & DT_MASKS_GROUP) || depth > DT_MASKS_NESTING_MAX) return FALSE;
   gboolean changed = FALSE;
@@ -1594,16 +1599,19 @@ static gboolean _unshare_nested(GList **forms,
     if(!child || child == grp || !(child->type & DT_MASKS_GROUP)
        || (child->type & DT_MASKS_CLONE))
       continue;
-    if(g_hash_table_contains(seen, GINT_TO_POINTER(child->formid))
-       || (classic_elsewhere && !dt_masks_group_marker(child)
-           && _ref_count(*forms, child->formid) + _root_uses(roots, child->formid) > 1))
+    const gboolean settings = pt->opacity != 1.0f || (pt->state & DT_MASKS_STATE_INVERSE);
+    const gboolean copy =
+      in_copy || g_hash_table_contains(seen, GINT_TO_POINTER(child->formid))
+      || (classic_elsewhere && (!dt_masks_group_marker(child) || settings)
+          && _ref_count(*forms, child->formid) + _root_uses(roots, child->formid) > 1);
+    if(copy)
     {
       child = _copy_group(forms, child, grp->formid);
       pt->formid = child->formid;
       changed = TRUE;
     }
     g_hash_table_add(seen, GINT_TO_POINTER(child->formid));
-    changed |= _unshare_nested(forms, child, seen, roots, depth + 1, classic_elsewhere);
+    changed |= _unshare_nested(forms, child, seen, roots, depth + 1, classic_elsewhere, copy);
   }
   return changed;
 }
@@ -1672,7 +1680,11 @@ static gboolean _has_visible_member(GList *forms, const dt_masks_form_t *g)
  * opacities multiply. Inverted, it holds only over a group at full opacity:
  * `o * (1 - g * x)` has no single-marker form, so that reference keeps its
  * settings, as does a refined or hidden one, or one to a group shared with
- * another reference. */
+ * another reference. A classic tree holds none of those once _unshare_nested
+ * has run, and the panel writes none, so every reference ends up with nothing
+ * to show: the panel draws a nested group by its header only. A group with
+ * nothing visible is no exception, since its holder leaves it out whatever
+ * the settings, on its reference or on its marker. */
 static gboolean _fold_nested_refs(GList *forms,
                                   dt_masks_form_t *grp,
                                   GHashTable *classic,
@@ -1701,7 +1713,6 @@ static gboolean _fold_nested_refs(GList *forms,
        || _live_refs(forms, child->formid, classic, reachable)
             + _root_uses(roots, child->formid) != 1)
       continue;
-    if(!_has_visible_member(forms, child)) continue;
     if(inverted && mk->group_opacity != 1.0f) continue;
 
     if(inverted) mk->state ^= DT_MASKS_STATE_OP_INVERT;
@@ -2098,7 +2109,7 @@ gboolean dt_masks_group_mark_classic_runs(GList **forms,
   // a classic group gets one reference before it is converted, since its
   // reference's settings move onto it
   GHashTable *seen = g_hash_table_new(NULL, NULL);
-  gboolean changed = _unshare_nested(forms, grp, seen, roots, 0, TRUE);
+  gboolean changed = _unshare_nested(forms, grp, seen, roots, 0, TRUE, FALSE);
   g_hash_table_destroy(seen);
 
   GHashTable *classic = g_hash_table_new(NULL, NULL);
@@ -2107,7 +2118,7 @@ gboolean dt_masks_group_mark_classic_runs(GList **forms,
   changed |= _convert_classic(forms, grp, NULL, 0, made);
 
   seen = g_hash_table_new(NULL, NULL);
-  changed |= _unshare_nested(forms, grp, seen, roots, 0, FALSE);
+  changed |= _unshare_nested(forms, grp, seen, roots, 0, FALSE, FALSE);
   g_hash_table_destroy(seen);
 
   // only a tree converted here: a flexi-authored one keeps what its author set
@@ -2720,13 +2731,9 @@ gboolean dt_masks_events_mouse_leave(dt_iop_module_t *module)
   if(dev->form_gui)
   {
     dt_masks_form_gui_t *gui = dev->form_gui;
-    float zoom_x, zoom_y;
-    dt_dev_get_viewport_params(&dev->full, NULL, NULL, &zoom_x, &zoom_y);
 
-    float wd, ht;
-    dt_masks_get_image_size(&wd, &ht, NULL, NULL);
-    gui->posx = (.5f + zoom_x) * wd;
-    gui->posy = (.5f + zoom_y) * ht;
+    // an armed shape is hidden off the canvas (dt_masks_events_post_expose)
+    if(gui->creation) dt_control_queue_redraw_center();
 
     // off the canvas nothing is hovered: the panel shows its selection again
     // (dt_iop_gui_blend_masks_hover_form), rather than the last shape the cursor
@@ -3105,11 +3112,6 @@ void dt_masks_events_post_expose(const dt_iop_module_t *module,
   if(!gui) return;
   if(!form) return;
 
-  cairo_save(cr);
-  cairo_set_source_rgb(cr, .3, .3, .3);
-
-  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-
   // we update the form if needed
   // add preview when creating a circle, ellipse and gradient
   if(!(((form->type & DT_MASKS_CIRCLE)
@@ -3117,6 +3119,21 @@ void dt_masks_events_post_expose(const dt_iop_module_t *module,
         || (form->type & DT_MASKS_GRADIENT))
        && gui->creation))
     dt_masks_gui_form_test_create(form, gui, module);
+
+  // before the first click these shapes are only a preview drawn at the
+  // pointer, so with the pointer off the canvas there is nothing to show. Not
+  // before the update above: an armed brush ignores the pointer until its
+  // gui points exist
+  if(gui->creation && gui->guipoints_count == 0 && !gui->form_dragging
+     && (form->type & (DT_MASKS_CIRCLE | DT_MASKS_ELLIPSE
+                       | DT_MASKS_GRADIENT | DT_MASKS_BRUSH))
+     && !dt_ui_pointer_on_canvas(darktable.gui->ui))
+    return;
+
+  cairo_save(cr);
+  cairo_set_source_rgb(cr, .3, .3, .3);
+
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 
   // draw form
   if(form->type & DT_MASKS_GROUP)
@@ -3231,6 +3248,29 @@ gboolean dt_masks_cancel_creation(void)
     dt_masks_change_form_gui(NULL);
   dt_control_queue_redraw_center();
   return TRUE;
+}
+
+// the canvas state keeps the module a shape is being drawn for, and the one a
+// ctrl+click keeps re-arming. Left behind when the module goes (history
+// replaced by a dropped xmp, image change), the first would be dereferenced
+// by the next dt_masks_change_form_gui, and the second would also keep the
+// panel halo hidden, as a shape creation never ending
+void dt_masks_forget_module(dt_iop_module_t *module)
+{
+  dt_masks_form_gui_t *gui = module->dev ? module->dev->form_gui : NULL;
+  if(!gui) return;
+
+  if(gui->creation_continuous_module == module)
+  {
+    gui->creation_continuous = FALSE;
+    gui->creation_continuous_module = NULL;
+  }
+  if(gui->creation_module == module)
+  {
+    gui->creation_module = NULL;
+    // nothing is left to finish the shape being drawn
+    if(module->dev == darktable.develop) dt_masks_change_form_gui(NULL);
+  }
 }
 
 void dt_masks_reset_form_gui(void)
@@ -3789,17 +3829,6 @@ static gboolean _id_in_list(GList *formids, const dt_mask_id_t formid)
   return FALSE;
 }
 
-// does the nested group `grp` hold, at any depth, a point named in `formids`?
-static gboolean _subtree_names_any(GList *forms,
-                                   dt_masks_form_t *grp,
-                                   GList *formids,
-                                   const int depth)
-{
-  for(GList *l = formids; l; l = g_list_next(l))
-    if(_find_node(forms, grp, GPOINTER_TO_INT(l->data), NULL, NULL, depth)) return TRUE;
-  return FALSE;
-}
-
 static void _isolate_state(GList *forms,
                            dt_masks_form_t *grp,
                            GList *formids,
@@ -3810,24 +3839,20 @@ static void _isolate_state(GList *forms,
   for(GList *l = grp->points; l; l = g_list_next(l))
   {
     dt_masks_point_group_t *pt = l->data;
-    dt_masks_form_t *child = dt_masks_point_is_marker(pt)
-                               ? NULL
-                               : dt_masks_get_from_id_ext(forms, pt->formid);
-    if(child == grp || (child && !(child->type & DT_MASKS_GROUP))) child = NULL;
-    // without formids ("solo off") the bits come off everywhere. A nested
-    // group kept whole is cleared all the way down, of an earlier solo inside it
-    if(!formids || _id_in_list(formids, pt->formid))
-    {
-      pt->state &= ~bits;
-      if(child) _isolate_state(forms, child, NULL, bits, depth + 1);
-    }
-    // a nested group holding what is singled out stays, and is isolated in turn
-    else if(child && _subtree_names_any(forms, child, formids, depth + 1))
-    {
-      pt->state &= ~bits;
-      _isolate_state(forms, child, formids, bits, depth + 1);
-    }
-    else
+    const gboolean named = !formids || _id_in_list(formids, pt->formid);
+    // a marker, and the point holding a nested group, carry no member state
+    // (dev-doc/masks_data_model.md): the bits go on the group's members
+    // instead, which renders the same, since a group with nothing visible is
+    // left out by its holder. They come off, of masks saved with them set
+    pt->state &= ~bits;
+    if(dt_masks_point_is_marker(pt)) continue;
+    dt_masks_form_t *child = dt_masks_get_from_id_ext(forms, pt->formid);
+    if(child && child != grp && (child->type & DT_MASKS_GROUP))
+      // a nested group named whole is cleared all the way down, of an earlier
+      // solo inside it. Any other is isolated in turn: hidden whole when it
+      // holds nothing named
+      _isolate_state(forms, child, named ? NULL : formids, bits, depth + 1);
+    else if(!named)
       pt->state |= bits;
   }
 }
@@ -4883,8 +4908,6 @@ void dt_masks_stroke_polyline(cairo_t *cr,
   }
   dt_masks_line_stroke(cr, border, source, selected, zoom_scale);
 }
-
-#include "detail.c"
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

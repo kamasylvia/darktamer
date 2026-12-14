@@ -17,9 +17,9 @@
 */
 
 /** Note :
- * we use finite-math-only and fast-math because divisions by zero are manually avoided in the code
- * fp-contract=fast enables hardware-accelerated Fused Multiply-Add
- * the rest is loop reorganization and vectorization optimization
+ * loop reorganization and vectorization optimization only: the math has to
+ * round like the OpenCL kernels, so no fast-math or fp-contract here
+ * (see the target options in src/iop/CMakeLists.txt)
  **/
 #if defined(__GNUC__)
 #pragma GCC optimize ("unroll-loops", "tree-loop-if-convert", \
@@ -29,7 +29,6 @@
                       "split-ivs-in-unroller", "variable-expansion-in-unroller", \
                       "split-loops", "ivopts", "predictive-commoning",\
                       "tree-loop-linear", "loop-block", "loop-strip-mine", \
-                      "finite-math-only", "fp-contract=fast", "fast-math", \
                       "tree-vectorize", "no-math-errno")
 #endif
 
@@ -40,6 +39,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "chart/common.h"
+#include "develop/blend.h"
 #include "develop/imageop_gui.h"
 #include "dtgtk/drawingarea.h"
 #include "common/chromatic_adaptation.h"
@@ -52,6 +52,7 @@
 #include "common/dttypes.h"
 #include "develop/imageop_math.h"
 #include "develop/openmp_maths.h"
+#include "develop/pixelpipe_hb.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "control/control.h"
@@ -71,7 +72,6 @@
 DT_MODULE_INTROSPECTION(4, dt_iop_channelmixer_rgb_params_t)
 
 #define CHANNEL_SIZE 4
-#define INVERSE_SQRT_3 0.5773502691896258f
 #define COLOR_MIN -2.0
 #define COLOR_MAX 2.0
 #define ILLUM_X_MAX 360.0
@@ -744,13 +744,16 @@ static inline void _gamut_mapping(const dt_aligned_pixel_t input,
   const float Delta = Y * (sqf(delta[0]) + sqf(delta[1]));
 
   // Compress chromaticity (move toward white point)
-  const float correction = (compression == 0.0f) ? 0.f : powf(Delta, compression);
+  // compression 1 is the default and must not go through the device's pow()
+  const float correction = (compression == 0.0f) ? 0.f
+                         : (compression == 1.0f) ? Delta
+                         : powf(Delta, compression);
   for(size_t c = 0; c < 2; c++)
   {
     // Ensure the correction does not bring our uyY vector the other side of D50
     // that would switch to the opposite color, so we clip at D50
     // correction * delta[c] + uvY[c]
-    const float tmp = DT_FMA(correction, delta[c], uvY[c]);
+    const float tmp = fmaf(correction, delta[c], uvY[c]);
     uvY[c] = (uvY[c] > D50[c])  ? fmaxf(tmp, D50[c])
                                 : fminf(tmp, D50[c]);
   }
@@ -785,7 +788,7 @@ static inline void _luma_chroma(const dt_aligned_pixel_t input,
 {
   // Compute euclidean norm
   float norm = euclidean_norm(input);
-  const float avg = fmaxf((input[0] + input[1] + input[2]) / 3.0f, NORM_MIN);
+  const float avg = fmaxf((input[0] + input[1] + input[2]) * DT_ONE_THIRD, NORM_MIN);
 
   if(norm > 0.f && avg > 0.f)
   {
@@ -809,7 +812,7 @@ static inline void _luma_chroma(const dt_aligned_pixel_t input,
         coeff_ratio += sqf(1.0f - output[c]) * saturation[c];
     }
     else
-      coeff_ratio = scalar_product(output, saturation) / 3.f;
+      coeff_ratio = scalar_product(output, saturation) * DT_ONE_THIRD;
 
     // Adjust the RGB ratios with the pixel correction
     for_three_channels(c)
@@ -818,9 +821,7 @@ static inline void _luma_chroma(const dt_aligned_pixel_t input,
       // result to be invalid too otherwise bright saturated blues end
       // up solid black
       const float min_ratio = (output[c] < 0.0f) ? output[c] : 0.0f;
-      const float output_inverse = 1.0f - output[c];
-      output[c] = fmaxf(DT_FMA(output_inverse, coeff_ratio, output[c]),
-                        min_ratio); // output_inverse  * coeff_ratio + output
+      output[c] = fmaxf(mixf(output[c], 1.0f, coeff_ratio), min_ratio);
     }
 
     // The above interpolation between original pixel ratios and
@@ -838,6 +839,38 @@ static inline void _luma_chroma(const dt_aligned_pixel_t input,
     // we have black, 0 stays 0, no luminance = no color
     for_three_channels(c)
       output[c] = input[c];
+  }
+}
+
+/* The pipeline RGB to LMS matrix of the adaptation `kind` and the matrix from
+   the mixed LMS (or RGB) to XYZ, for the CPU loop and the OpenCL kernels */
+static void _adaptation_matrices(const dt_adaptation_t kind,
+                                 const dt_colormatrix_t RGB_to_XYZ,
+                                 const dt_colormatrix_t MIX,
+                                 dt_colormatrix_t RGB_to_LMS,
+                                 dt_colormatrix_t MIX_to_XYZ)
+{
+  switch(kind)
+  {
+    case DT_ADAPTATION_FULL_BRADFORD:
+    case DT_ADAPTATION_LINEAR_BRADFORD:
+      make_RGB_to_Bradford_LMS(RGB_to_XYZ, RGB_to_LMS);
+      make_Bradford_LMS_to_XYZ(MIX, MIX_to_XYZ);
+      break;
+    case DT_ADAPTATION_CAT16:
+      make_RGB_to_CAT16_LMS(RGB_to_XYZ, RGB_to_LMS);
+      make_CAT16_LMS_to_XYZ(MIX, MIX_to_XYZ);
+      break;
+    case DT_ADAPTATION_XYZ:
+      dt_colormatrix_copy(RGB_to_LMS, RGB_to_XYZ);
+      dt_colormatrix_copy(MIX_to_XYZ, MIX);
+      break;
+    case DT_ADAPTATION_RGB:
+    case DT_ADAPTATION_LAST:
+    default:
+      // RGB_to_LMS not applied, since we are not adapting WB
+      dt_colormatrix_mul(MIX_to_XYZ, RGB_to_XYZ, MIX);
+      break;
   }
 }
 
@@ -863,28 +896,7 @@ static inline void _loop_switch(const float *const restrict in,
 {
   dt_colormatrix_t RGB_to_LMS = { { 0.0f, 0.0f, 0.0f, 0.0f } };
   dt_colormatrix_t MIX_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  switch (kind)
-  {
-    case DT_ADAPTATION_FULL_BRADFORD:
-    case DT_ADAPTATION_LINEAR_BRADFORD:
-      make_RGB_to_Bradford_LMS(RGB_to_XYZ, RGB_to_LMS);
-      make_Bradford_LMS_to_XYZ(MIX, MIX_to_XYZ);
-      break;
-    case DT_ADAPTATION_CAT16:
-      make_RGB_to_CAT16_LMS(RGB_to_XYZ, RGB_to_LMS);
-      make_CAT16_LMS_to_XYZ(MIX, MIX_to_XYZ);
-      break;
-    case DT_ADAPTATION_XYZ:
-      dt_colormatrix_copy(RGB_to_LMS, RGB_to_XYZ);
-      dt_colormatrix_copy(MIX_to_XYZ, MIX);
-      break;
-    case DT_ADAPTATION_RGB:
-    case DT_ADAPTATION_LAST:
-    default:
-      // RGB_to_LMS not applied, since we are not adapting WB
-      dt_colormatrix_mul(MIX_to_XYZ, RGB_to_XYZ, MIX);
-      break;
-  }
+  _adaptation_matrices(kind, RGB_to_XYZ, MIX, RGB_to_LMS, MIX_to_XYZ);
   const float minval = clip ? 0.0f : -FLT_MAX;
   const dt_aligned_pixel_t min_value = { minval, minval, minval, minval };
 
@@ -1388,23 +1400,20 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
 
     // Compute delta E 2000 to make your computer heat
     // ref: https://en.wikipedia.org/wiki/Color_difference#CIEDE2000
-    // note : it will only be luck if I didn't mess-up the computation somewhere
-    const float DL = Lab_ref[0] - Lab_test[0];
+    const float DL = Lab_test[0] - Lab_ref[0];
     const float L_avg = (Lab_ref[0] + Lab_test[0]) / 2.f;
     const float C_ref = dt_fast_hypotf(Lab_ref[1], Lab_ref[2]);
     const float C_test = dt_fast_hypotf(Lab_test[1], Lab_test[2]);
     const float C_avg = (C_ref + C_test) / 2.f;
-    float C_avg_7 = C_avg * C_avg; // C_avg²
-    C_avg_7 *= C_avg_7;            // C_avg⁴
-    C_avg_7 *= C_avg_7;            // C_avg⁸
-    C_avg_7 /= C_avg;              // C_avg⁷
+    const float C_avg_2 = C_avg * C_avg;
+    const float C_avg_7 = C_avg_2 * C_avg_2 * C_avg_2 * C_avg;
     // 25⁷ = 6103515625
     const float C_avg_7_ratio_sqrt = sqrtf(C_avg_7 / (C_avg_7 + 6103515625.f));
     const float a_ref_prime = Lab_ref[1] * (1.f + 0.5f * (1.f - C_avg_7_ratio_sqrt));
     const float a_test_prime = Lab_test[1] * (1.f + 0.5f * (1.f - C_avg_7_ratio_sqrt));
     const float C_ref_prime = dt_fast_hypotf(a_ref_prime, Lab_ref[2]);
     const float C_test_prime = dt_fast_hypotf(a_test_prime, Lab_test[2]);
-    const float DC_prime = C_ref_prime - C_test_prime;
+    const float DC_prime = C_test_prime - C_ref_prime;
     const float C_avg_prime = (C_ref_prime + C_test_prime) / 2.f;
     float h_ref_prime = atan2f(Lab_ref[2], a_ref_prime);
     float h_test_prime = atan2f(Lab_test[2], a_test_prime);
@@ -1415,15 +1424,15 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
 
     // Get the hue angles from [-pi ; pi] back to [0 ; 2 pi],
     // again, to comply with specifications
-    if(h_ref_prime < 0.f) h_ref_prime = DT_2PI_F - h_ref_prime;
-    if(h_test_prime < 0.f) h_test_prime = DT_2PI_F - h_test_prime;
+    if(h_ref_prime < 0.f) h_ref_prime += DT_2PI_F;
+    if(h_test_prime < 0.f) h_test_prime += DT_2PI_F;
 
     // Convert to degrees, again to comply with specs
     h_ref_prime = rad2degf(h_ref_prime);
     h_test_prime = rad2degf(h_test_prime);
 
     float Dh_prime = h_test_prime - h_ref_prime;
-    float Dh_prime_abs = fabsf(Dh_prime);
+    const float Dh_prime_abs = fabsf(Dh_prime);
     if(C_test_prime == 0.f || C_ref_prime == 0.f)
       Dh_prime = 0.f;
     else if(Dh_prime_abs <= 180.f)
@@ -1432,9 +1441,6 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
       Dh_prime += 360.f;
     else if(Dh_prime_abs > 180.f && (h_test_prime > h_ref_prime))
       Dh_prime -= 360.f;
-
-    // update abs(Dh_prime) for later
-    Dh_prime_abs = fabsf(Dh_prime);
 
     const float DH_prime =
       2.f * sqrtf(C_test_prime * C_ref_prime) * sinf(deg2radf(Dh_prime) / 2.f);
@@ -1458,7 +1464,11 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
     const float S_L = 1.f + (0.015f * sqf(L_avg - 50.f)) / sqrtf(20.f + sqf(L_avg - 50.f));
     const float S_C = 1.f + 0.045f * C_avg_prime;
     const float S_H = 1.f + 0.015f * C_avg_prime * T;
-    const float R_T = -2.f * C_avg_7_ratio_sqrt
+    const float C_avg_prime_2 = C_avg_prime * C_avg_prime;
+    const float C_avg_prime_7 = C_avg_prime_2 * C_avg_prime_2 * C_avg_prime_2 * C_avg_prime;
+    const float C_avg_prime_7_ratio_sqrt =
+      sqrtf(C_avg_prime_7 / (C_avg_prime_7 + 6103515625.f));
+    const float R_T = -2.f * C_avg_prime_7_ratio_sqrt
                       * sinf(deg2radf(60.f) * expf(-sqf((H_avg_prime - 275.f) / 25.f)));
 
     // roll the drum, here goes the Delta E, finally…
@@ -1496,10 +1506,58 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
       w = sqrtf(expf(-sqf(delta_hue) / 2.f));
 
 
+typedef enum dt_normalization_status_t
+{
+  DT_NORMALIZATION_KNOWN,
+  DT_NORMALIZATION_UPSTREAM_UNKNOWN,
+  DT_NORMALIZATION_BAD_FIT
+} dt_normalization_status_t;
+
 typedef struct {
   float black;
-  float exposure;
+  float exposure_ev;
+  dt_normalization_status_t normalization;
 } extraction_result_t;
+
+// the enabled exposure instances upstream of piece in its pipe: how many there are, and
+// the record of the single instance when there is exactly one. -1 (unknown) as soon as
+// one of them is masked or blended, it is in automatic (deflicker) mode, or several are enabled
+// only exposure pieces are counted: pieces between them and this module (input color
+// profile, or any other module) are assumed to commute with the undo once the patches are
+// converted back to camera RGB. Refusing whenever any other piece is enabled in between
+// would refuse the common case
+static int _upstream_exposure(const dt_dev_pixelpipe_iop_t *piece,
+                              dt_dev_pixelpipe_linear_t *record)
+{
+  int n = 0;
+  for(GList *nodes = piece->pipe->nodes; nodes; nodes = g_list_next(nodes))
+  {
+    const dt_dev_pixelpipe_iop_t *node = nodes->data;
+    if(node == piece) break; // everything before piece is upstream in this pipe
+    if(!node->enabled || !dt_iop_module_is(node->module, "exposure")) continue;
+    const dt_develop_blend_params_t *bp = node->blendop_data;
+    if(!node->linear.valid || (bp && bp->mask_mode != DEVELOP_MASK_DISABLED)) return -1;
+    if(n > 0) return -1;
+    *record = node->linear;
+    n = 1;
+  }
+  return n;
+}
+
+// the "Normalization values" tail of the report label: the fitted values, or a note
+// when the upstream exposure transform could not be undone
+static gchar *_normalization_text(const extraction_result_t *r)
+{
+  if(r->normalization == DT_NORMALIZATION_KNOWN)
+    return g_strdup_printf(_("exposure compensation: \t%+.2f EV\nblack offset: \t%+.4f"),
+                           r->exposure_ev, r->black);
+  if(r->normalization == DT_NORMALIZATION_BAD_FIT)
+    return g_strdup(_("not available: the fitted values\n"
+                      "cannot be set in exposure"));
+  return g_strdup(_("not available: exposure has several\n"
+                    "instances, a mask or blending,\n"
+                    "or is in automatic mode"));
+}
 
 static const extraction_result_t _extract_patches(const float *const restrict in,
                                                   const dt_iop_roi_t *const roi_in,
@@ -1507,7 +1565,8 @@ static const extraction_result_t _extract_patches(const float *const restrict in
                                                   const dt_colormatrix_t RGB_to_XYZ,
                                                   const dt_colormatrix_t XYZ_to_CAM,
                                                   float *const restrict patches,
-                                                  const gboolean normalize_exposure)
+                                                  const gboolean normalize_exposure,
+                                                  const dt_dev_pixelpipe_iop_t *piece)
 {
   const size_t width = roi_in->width;
   const size_t height = roi_in->height;
@@ -1635,8 +1694,17 @@ static const extraction_result_t _extract_patches(const float *const restrict in
   // so we convert back the patches to camera RGB space and search the best fit of
   // RGB_ref = exposure * (RGB_test - offset) for offset.
   float black = 0.f;
-  const float user_exposure = exp2f(dt_dev_exposure_get_exposure(darktable.develop));
-  const float user_black = dt_dev_exposure_get_black(darktable.develop);
+  // exposure was applied to the patches above only when normalizing
+  const float white_norm = normalize_exposure ? exposure : 1.f;
+  float upstream_offset = 0.f;
+  float upstream_scale = 1.f;
+  dt_dev_pixelpipe_linear_t record = { 0 };
+  const int n = _upstream_exposure(piece, &record);
+  if(n == 1)
+  {
+    upstream_offset = record.offset;
+    upstream_scale = record.scale;
+  }
 
   if(XYZ_to_CAM)
   {
@@ -1657,7 +1725,7 @@ static const extraction_result_t _extract_patches(const float *const restrict in
 
       // Undo exposure module settings
       for_three_channels(c)
-        RGB_test[c] = RGB_test[c] / user_exposure / exposure + user_black;
+        RGB_test[c] = RGB_test[c] / white_norm / upstream_scale + upstream_offset;
 
       // From now on, we have all the reference and test data in camera RGB space
       // where exposure and black level are applied
@@ -1688,7 +1756,7 @@ static const extraction_result_t _extract_patches(const float *const restrict in
       // Undo exposure module settings
       for_three_channels(c)
       {
-        RGB_test[c] = RGB_test[c] / user_exposure / exposure + user_black;
+        RGB_test[c] = RGB_test[c] / white_norm / upstream_scale + upstream_offset;
       }
 
       for_three_channels(c)
@@ -1704,16 +1772,47 @@ static const extraction_result_t _extract_patches(const float *const restrict in
     // using :
     //   exposure = covariance(RGB_test, RGB_ref) / variance(RGB_test)
     //   offset = mean(RGB_ref) - exposure * mean(RGB_test)
-    exposure = covariance / variance;
-    black = mean_ref - exposure * mean_test;
+    if(variance > 0.f)
+    {
+      exposure = covariance / variance;
+      black = mean_ref - exposure * mean_test;
+    }
+    else
+    {
+      exposure = 0.f;
+      black = 0.f;
+    }
   }
 
   // the exposure module applies output  = (input - offset) * exposure
   // but we compute output = input * exposure + offset
   // so, rescale offset to adapt our offset to exposure module GUI
-  black /= -exposure;
+  if(exposure > 0.f && dt_isfinite(exposure))
+    black /= -exposure;
+  else
+    black = 0.f;
 
-  const extraction_result_t result = { black, exposure };
+  // the total EV reproducing the fitted slope and black: the module applies
+  // scale = 1 / (2^-E - black), and a single instance upstream only needs its own
+  // compensation removed to report the slider value
+  float exposure_ev = 0.f;
+  dt_normalization_status_t normalization = DT_NORMALIZATION_BAD_FIT;
+  if(n < 0)
+    normalization = DT_NORMALIZATION_UPSTREAM_UNKNOWN;
+  else if(exposure > 0.f && dt_isfinite(exposure) && dt_isfinite(black))
+  {
+    const float white = 1.f / exposure + black;
+    if(white > 0.f)
+    {
+      const float total_ev = -log2f(white);
+      exposure_ev = total_ev - (n == 1 ? record.compensation : 0.f);
+      // exposure's slider limits: -18..+18 EV, and -1..+1 for the black level
+      if(dt_isfinite(exposure_ev) && fabsf(exposure_ev) <= 18.f && fabsf(black) <= 1.f)
+        normalization = DT_NORMALIZATION_KNOWN;
+    }
+  }
+
+  const extraction_result_t result = { black, exposure_ev, normalization };
   return result;
 }
 
@@ -1724,7 +1823,8 @@ static void _extract_color_checker(const float *const restrict in,
                                    const dt_colormatrix_t RGB_to_XYZ,
                                    const dt_colormatrix_t XYZ_to_RGB,
                                    const dt_colormatrix_t XYZ_to_CAM,
-                                   const dt_adaptation_t kind)
+                                   const dt_adaptation_t kind,
+                                   const dt_dev_pixelpipe_iop_t *piece)
 {
   float *const restrict patches = dt_alloc_align_float(g->checker->patches * 4);
 
@@ -1732,7 +1832,7 @@ static void _extract_color_checker(const float *const restrict in,
 
   extraction_result_t extraction_result =
     _extract_patches(out, roi_in, g, RGB_to_XYZ, XYZ_to_CAM,
-                     patches, TRUE);
+                     patches, TRUE, piece);
 
   // Compute the delta E
   float pre_wb_delta_E = 0.f;
@@ -1985,6 +2085,8 @@ static void _extract_color_checker(const float *const restrict in,
 
   g->profile_ready = TRUE;
 
+  gchar *normalization = _normalization_text(&extraction_result);
+
   // Update GUI label
   g_free(g->delta_E_label_text);
   g->delta_E_label_text
@@ -1998,9 +2100,7 @@ static void _extract_color_checker(const float *const restrict in,
                           "<tt>%+.4f \t%+.4f \t%+.4f\n"
                           "%+.4f \t%+.4f \t%+.4f\n"
                           "%+.4f \t%+.4f \t%+.4f</tt>\n\n"
-                          "<b>Normalization values</b>\n"
-                          "exposure compensation: \t%+.2f EV\n"
-                          "black offset: \t%+.4f"
+                          "<b>Normalization values</b>\n%s"
                           ),
                         diagnostic, pre_wb_delta_E, pre_wb_max_delta_E,
                         post_wb_delta_E, post_wb_max_delta_E,
@@ -2009,7 +2109,8 @@ static void _extract_color_checker(const float *const restrict in,
                         g->mix[0][0], g->mix[0][1], g->mix[0][2],
                         g->mix[1][0], g->mix[1][1], g->mix[1][2],
                         g->mix[2][0], g->mix[2][1], g->mix[2][2],
-                        log2f(extraction_result.exposure), extraction_result.black);
+                        normalization);
+  g_free(normalization);
 
   dt_free_align(patches);
 }
@@ -2019,11 +2120,12 @@ static void _validate_color_checker(const float *const restrict in,
                                     dt_iop_channelmixer_rgb_gui_data_t *g,
                                     const dt_colormatrix_t RGB_to_XYZ,
                                     const dt_colormatrix_t XYZ_to_RGB,
-                                    const dt_colormatrix_t XYZ_to_CAM)
+                                    const dt_colormatrix_t XYZ_to_CAM,
+                                    const dt_dev_pixelpipe_iop_t *piece)
 {
   float *const restrict patches = dt_alloc_align_float(4 * g->checker->patches);
   const extraction_result_t extraction_result =
-    _extract_patches(in, roi_in, g, RGB_to_XYZ, XYZ_to_CAM, patches, FALSE);
+    _extract_patches(in, roi_in, g, RGB_to_XYZ, XYZ_to_CAM, patches, FALSE, piece);
 
   // Compute the delta E
   float pre_wb_delta_E = 0.f;
@@ -2041,17 +2143,17 @@ static void _validate_color_checker(const float *const restrict in,
   else
     diagnostic = _("bad");
 
+  gchar *normalization = _normalization_text(&extraction_result);
+
   // Update GUI label
   g_free(g->delta_E_label_text);
   g->delta_E_label_text =
     g_strdup_printf(_("\n<b>Profile quality report: %s</b>\n"
                       "output ΔE: \tavg. %.2f; \tmax. %.2f\n\n"
-                      "<b>Normalization values</b>\n"
-                      "exposure compensation: \t%+.2f EV\n"
-                      "black offset: \t%+.4f"),
+                      "<b>Normalization values</b>\n%s"),
                     diagnostic, pre_wb_delta_E, pre_wb_max_delta_E,
-                    log2f(extraction_result.exposure),
-                    extraction_result.black);
+                    normalization);
+  g_free(normalization);
 
   dt_free_align(patches);
 }
@@ -2345,7 +2447,7 @@ void process(dt_iop_module_t *self,
     {
       dt_iop_gui_enter_critical_section(self);
       _extract_color_checker(in, out, roi_in, g, RGB_to_XYZ,
-                             XYZ_to_RGB, XYZ_to_CAM, data->adaptation);
+                             XYZ_to_RGB, XYZ_to_CAM, data->adaptation, piece);
       g->run_profile = FALSE;
       dt_iop_gui_leave_critical_section(self);
     }
@@ -2441,7 +2543,7 @@ void process(dt_iop_module_t *self,
   if(self->dev->gui_attached && g)
     if(g->run_validation && dt_pipe_is_preview(pipe))
     {
-      _validate_color_checker(out, roi_out, g, RGB_to_XYZ, XYZ_to_RGB, XYZ_to_CAM);
+      _validate_color_checker(out, roi_out, g, RGB_to_XYZ, XYZ_to_RGB, XYZ_to_CAM, piece);
       g->run_validation = FALSE;
     }
 }
@@ -2483,10 +2585,16 @@ int process_cl(dt_iop_module_t *self,
     (devid, 12 * sizeof(float), (float*)work_profile->matrix_in);
   const cl_mem output_matrix_cl = dt_opencl_copy_host_to_device_constant
     (devid, 12 * sizeof(float), (float*)work_profile->matrix_out);
-  const cl_mem MIX_cl = dt_opencl_copy_host_to_device_constant
-    (devid, 12 * sizeof(float), d->MIX);
+  dt_colormatrix_t RGB_to_LMS = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+  dt_colormatrix_t MIX_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+  _adaptation_matrices(d->adaptation, work_profile->matrix_in, d->MIX, RGB_to_LMS, MIX_to_XYZ);
+  const cl_mem RGB_to_LMS_cl = dt_opencl_copy_host_to_device_constant
+    (devid, 12 * sizeof(float), RGB_to_LMS);
+  const cl_mem MIX_to_XYZ_cl = dt_opencl_copy_host_to_device_constant
+    (devid, 12 * sizeof(float), MIX_to_XYZ);
 
-  if(input_matrix_cl == NULL || output_matrix_cl == NULL || MIX_cl == NULL)
+  if(input_matrix_cl == NULL || output_matrix_cl == NULL
+     || RGB_to_LMS_cl == NULL || MIX_to_XYZ_cl == NULL)
     goto error;
   // select the right kernel for the current LMS space
   int kernel = gd->kernel_channelmixer_rgb_rgb;
@@ -2526,7 +2634,8 @@ int process_cl(dt_iop_module_t *self,
           CLARG(dev_in), CLARG(dev_out),
           CLARG(width), CLARG(height),
           CLARG(input_matrix_cl), CLARG(output_matrix_cl),
-          CLARG(MIX_cl), CLARG(illuminant), CLARG(d->saturation),
+          CLARG(RGB_to_LMS_cl), CLARG(MIX_to_XYZ_cl),
+          CLARG(illuminant), CLARG(d->saturation),
           CLARG(d->lightness), CLARG(d->grey),
           CLARG(d->p), CLARG(d->gamut), CLARG(d->clip), CLARG(d->apply_grey),
           CLARG(d->version));
@@ -2534,13 +2643,14 @@ int process_cl(dt_iop_module_t *self,
 error:
   dt_opencl_release_mem_object(input_matrix_cl);
   dt_opencl_release_mem_object(output_matrix_cl);
-  dt_opencl_release_mem_object(MIX_cl);
+  dt_opencl_release_mem_object(RGB_to_LMS_cl);
+  dt_opencl_release_mem_object(MIX_to_XYZ_cl);
   return err;
 }
 
 void init_global(dt_iop_module_so_t *self)
 {
-  const int program = 32; // extended.cl in programs.conf
+  const int program = 32; // channelmixer.cl in programs.conf
   dt_iop_channelmixer_rgb_global_data_t *gd = malloc(sizeof(dt_iop_channelmixer_rgb_global_data_t));
 
   self->data = gd;
@@ -2847,9 +2957,10 @@ int button_released(dt_iop_module_t *self,
 
 gboolean canvas_overlay_active(dt_iop_module_t *self)
 {
-  // the color checker overlay and its handles
+  // only while hovering or dragging one of the color checker's corner handles
   const dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
-  return self->enabled && g && g->is_profiling_started;
+  return self->enabled && g && g->is_profiling_started
+         && (g->drag_drop || g->is_cursor_close);
 }
 
 void gui_post_expose(dt_iop_module_t *self,
@@ -4799,6 +4910,9 @@ void gui_init(dt_iop_module_t *self)
 
   g->temperature = dt_bauhaus_slider_from_params(self, N_("temperature"));
   dt_bauhaus_slider_set_soft_range(g->temperature, 3000., 7000.);
+  // 1 mired per step: equal steps in kelvin look too large at low temperatures
+  // and too small at high ones
+  dt_bauhaus_slider_set_step_reciprocal(g->temperature, 1e-6f);
   dt_bauhaus_slider_set_digits(g->temperature, 0);
   dt_bauhaus_slider_set_format(g->temperature, " K");
   _paint_temperature_background(self);

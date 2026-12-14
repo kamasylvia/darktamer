@@ -1164,6 +1164,7 @@ static void _gui_multiinstance_callback(GtkButton *button,
   GMenu *section = g_menu_new();
   g_menu_append(section, _("rename"), "instances.rename");
   g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+  g_object_unref(section);
   
   GActionGroup *action_group = gtk_widget_get_action_group(GTK_WIDGET(button), "instances");
   GAction *action;
@@ -1374,6 +1375,12 @@ static void _gui_off_callback(GtkToggleButton *togglebutton,
 
   // rebuild the accelerators
   dt_iop_connect_accels_multi(module->so);
+
+  // sync the focused module's masks panel with the new power state (header
+  // button sensitivity, and unfolding when a disabled masked module is turned
+  // on) without relying on _dev_auto_module_label() refreshing the header
+  if(darktable.develop && darktable.develop->gui_module == module)
+    dt_iop_gui_blend_masks_panel_relocate(module);
 }
 
 gboolean dt_iop_so_is_hidden(const dt_iop_module_so_t *module)
@@ -2032,6 +2039,8 @@ GList *dt_iop_load_modules(dt_develop_t *dev)
 
 void dt_iop_cleanup_module(dt_iop_module_t *module)
 {
+  dt_masks_forget_module(module);
+
   module->cleanup(module);
 
   free(module->blend_params);
@@ -2595,6 +2604,7 @@ void dt_iop_commit_params(dt_iop_module_t *module,
 
 void dt_iop_gui_cleanup_module(dt_iop_module_t *module)
 {
+  dt_masks_forget_module(module);
   if(darktable.develop->header_buttons_module == module)
     darktable.develop->header_buttons_module = NULL;
   g_slist_free_full(module->widget_list, g_free);

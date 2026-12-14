@@ -34,11 +34,6 @@
       - Internal CPU code tiling for performance? tile size would be the same as for rcd
 */
 
-#ifdef __GNUC__
-  #pragma GCC push_options
-  #pragma GCC optimize ("fp-contract=fast", "finite-math-only", "no-math-errno")
-#endif
-
 #define CAPTURE_KERNEL_ALIGN 32
 #define CAPTURE_GAUSS_FRACTION 0.01f
 #define CAPTURE_SAME_RADIUS 0.04f
@@ -774,8 +769,9 @@ static void _modify_blend(float *blend,
                           const int height)
 {
   const float threshold = 0.6f * sqrf(dthresh);
-  const float tscale = 200.0f;
-  const float offset = -2.5f + tscale * threshold / 2.0f;
+  const float offset = -2.5f + 100.0f * threshold;
+  const float cv_min = expf((offset - logf(99.0f)) / 200.0f) - 1.0f;
+  const float cv_min2 = cv_min > 0.0f ? cv_min * cv_min : -1.0f;
   DT_OMP_FOR()
   for(int irow = 0; irow < height; irow++)
   {
@@ -806,13 +802,19 @@ static void _modify_blend(float *blend,
         sum_sq += delta*delta;
       }
       // we don't have to count locations as it's always 21
-      const float mean_delta = sum / 21.0f;
+      const float mean_delta = sum * 0x1.861862p-5f; // / 21.0f; see below
       const float mean = MAX(NORM_MIN, reference + mean_delta);
-      const float variance = MAX(0.0f, sum_sq / 21.0f - mean_delta * mean_delta);
-      const float modified_coef_variation = sqrtf(variance / mean);
-      const float t = logf(1.0f + modified_coef_variation);
-      const float weight = 1.0f / (1.0f + expf(offset - tscale * t));
-      blend[k] = CLIP(blend[k] * 1.01011f * (weight - 0.01f));
+      const float variance = MAX(0.0f, sum_sq * 0x1.861862p-5f - mean_delta * mean_delta);
+      const float vm = variance / mean;
+      float bval = 0.0f;
+      if(vm >= cv_min2)
+      {
+        const float modified_coef_variation = sqrtf(vm);
+        const float t = fastlog(1.0f + modified_coef_variation);
+        const float weight = 1.0f / (1.0f + dt_fast_expf(offset - 200.0f * t));
+        bval = CLIP(blend[k] * 1.01011f * (weight - 0.01f));
+      }
+      blend[k] = bval;
       luminance[k] = Yold[k];
     }
   }
@@ -955,11 +957,6 @@ static void _capture_sharpen(dt_iop_module_t *self,
   dt_free_align(luminance);
   dt_free_align(blendmask);
 }
-
-// revert aggressive optimizing
-#ifdef __GNUC__
-  #pragma GCC pop_options
-#endif
 
 #if HAVE_OPENCL
 
@@ -1112,8 +1109,12 @@ static int _capture_sharpen_cl(dt_iop_module_t *self,
           CLARG(blendmask), CLARG(tmp2), CLARG(width), CLARG(height));
   if(err != CL_SUCCESS) goto finish;
 
+  const float threshold = 0.6f * sqrf(d->cs_thrs);
+  const float offset = -2.5f + 100.0f * threshold;
+  const float cv_min = expf((offset - logf(99.0f)) / 200.0f) - 1.0f;
+  const float cv_min2 = cv_min > 0.0f ? cv_min * cv_min : -1.0f;
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->modify_blend, width, height,
-          CLARG(tmp2), CLARG(tmp1), CLARG(luminance), CLARG(d->cs_thrs), CLARG(width), CLARG(height));
+          CLARG(tmp2), CLARG(tmp1), CLARG(luminance), CLARG(offset), CLARG(width), CLARG(height), CLARG(cv_min2));
   if(err != CL_SUCCESS) goto finish;
 
   err = dt_gaussian_fast_blur_cl_buffer(devid, tmp2, blendmask, width, height, 2.0f, 1, 0.0f, 1.0f);

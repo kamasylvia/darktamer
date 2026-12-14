@@ -59,7 +59,7 @@ static inline float4 Lab_2_LCH(float4 Lab)
   H = (H > 0.0f) ? H / DT_2PI_F : 1.0f - fabs(H) / DT_2PI_F;
 
   const float L = Lab.x;
-  const float C = hypot(Lab.y, Lab.z);
+  const float C = dt_fast_hypot(Lab.y, Lab.z);
 
   return (float4)(L, C, H, Lab.w);
 }
@@ -77,16 +77,19 @@ static inline float4 LCH_2_Lab(float4 LCH)
 
 static inline float4 lab_f(float4 x)
 {
-  const float4 epsilon = 216.0f / 24389.0f;
-  const float4 kappa = 24389.0f / 27.0f;
-  return (x > epsilon) ? cbrt(x) : (kappa * x + (float4)16.0f) / ((float4)116.0f);
+  const float4 epsilon = 0x1.22354ep-7f; // 216.0f / 24389.0f;
+  const float4 kappa = 0x1.c3a5eep+9f; // 24389.0f / 27.0f;
+  /* fp32_div_4() for the CPU's correctly rounded (kappa * x + 16) / 116 */
+  const float4 lin = fp32_div_4(kappa * x + (float4)16.0f, (float4)116.0f);
+  return (x > epsilon) ? cbrt_refined_4(x) : lin;
 }
 
 
 static inline float4 XYZ_to_Lab(float4 xyz)
 {
   float4 lab;
-  const float4 d50i = (float4)(1.0f / 0.9642f, 1.0f, 1.0f / 0.8249f, 1.0f);
+  // const float4 d50i = (float4)(1.0f / 0.9642f, 1.0f, 1.0f / 0.8249f, 1.0f);
+  const float4 d50i = (float4)(0x1.09814cp+0f, 1.0f, 0x1.365736p+0f, 1.0f);
   xyz = lab_f(xyz * d50i);
   lab.x = 116.0f * xyz.y - 16.0f;
   lab.y = 500.0f * (xyz.x - xyz.y);
@@ -99,18 +102,22 @@ static inline float4 XYZ_to_Lab(float4 xyz)
 static inline float4 lab_f_inv(float4 x)
 {
   const float4 epsilon = 0.20689655172413796f; // cbrtf(216.0f/24389.0f
-  const float4 kappa   = 24389.0f / 27.0f;
-  return (x > epsilon) ? x*x*x : ((float4)116.0f * x - (float4)16.0f)/kappa;
+  const float4 kappa = 0x1.c3a5eep+9f; // 24389.0f / 27.0f;
+  /* fp32_div_4() for the CPU's correctly rounded division by kappa */
+  return (x > epsilon) ? x*x*x : fp32_div_4((float4)116.0f * x - (float4)16.0f, kappa);
 }
 
 
 static inline float4 Lab_to_XYZ(float4 Lab)
 {
+  /* the operations of dt_Lab_to_XYZ() on the CPU: products with the
+     reciprocal coefficients, then f.y added to f.x and f.z */
   const float4 d50 = (float4)(0.9642f, 1.0f, 0.8249f, 0.0f);
   float4 f;
-  f.y = (Lab.x + 16.0f)/116.0f;
-  f.x = Lab.y/500.0f + f.y;
-  f.z = f.y - Lab.z/200.0f;
+  f.y = (Lab.x + 16.0f) * 0x1.1a7b96p-7f; // (1.0f / 116.0f);
+  f.x = Lab.y * 0x1.0624dep-9f + f.y; // (1.0f / 500.0f)
+  f.z = Lab.z * -0x1.47ae14p-8f + f.y; //  (-1.0f / 200.0f)
+  f.w = 0.0f;
   return d50 * lab_f_inv(f);
 }
 
@@ -180,16 +187,16 @@ static inline float4 RGB_2_HSL(const float4 RGB)
   const float var_Max = fmax(R, fmax(G, B));
   const float del_Max = var_Max - var_Min;
 
-  const float L = (var_Max + var_Min) / 2.0f;
+  const float L = (var_Max + var_Min) * 0.5f;
 
   if(fabs(var_Max) > 1e-6f && fabs(del_Max) > 1e-6)
   {
     if (L < 0.5f) S = del_Max / (var_Max + var_Min);
     else          S = del_Max / (2.0f - var_Max - var_Min);
 
-    const float del_R = (((var_Max - R) / 6.0f) + (del_Max / 2.0f)) / del_Max;
-    const float del_G = (((var_Max - G) / 6.0f) + (del_Max / 2.0f)) / del_Max;
-    const float del_B = (((var_Max - B) / 6.0f) + (del_Max / 2.0f)) / del_Max;
+    const float del_R = (((var_Max - R) / 6.0f) + (del_Max * 0.5f)) / del_Max;
+    const float del_G = (((var_Max - G) / 6.0f) + (del_Max * 0.5f)) / del_Max;
+    const float del_B = (((var_Max - B) / 6.0f) + (del_Max * 0.5f)) / del_Max;
 
     if      (R == var_Max) H = del_B - del_G;
     else if (G == var_Max) H = (1.0f / 3.0f) + del_R - del_B;
@@ -235,9 +242,9 @@ static inline float4 HSL_2_RGB(const float4 HSL)
 
     var_1 = 2.0f * L - var_2;
 
-    R = Hue_2_RGB(var_1, var_2, H + (1.0f / 3.0f));
+    R = Hue_2_RGB(var_1, var_2, H + DT_ONE_THIRD);
     G = Hue_2_RGB(var_1, var_2, H);
-    B = Hue_2_RGB(var_1, var_2, H - (1.0f / 3.0f));
+    B = Hue_2_RGB(var_1, var_2, H - DT_ONE_THIRD);
   }
 
   // returns RGB scaled to [0; 1] for each channel
@@ -398,7 +405,7 @@ static inline float4 XYZ_to_JzAzBz(float4 XYZ_D65)
     // ... through x^n. x^k - y^k = y^k * expm1(k * log1p((x-y)/y)), which is
     // accurate because log1p and expm1 are accurate near zero. The y^k factors
     // are t_m and t_s, already computed
-    const float t_l = dtcl_pow(l, n), t_m = dtcl_pow(m, n), t_s = dtcl_pow(s, n);
+    const float t_l = pow(l, n), t_m = pow(m, n), t_s = pow(s, n);
     const float dt_lm = t_m * expm1(n * log1p(d_lm / m));
     const float dt_sm = t_m * expm1(n * log1p(d_sm / m));
     const float dt_ls = t_s * expm1(n * log1p(d_ls / s));
@@ -422,7 +429,7 @@ static inline float4 XYZ_to_JzAzBz(float4 XYZ_D65)
     const float d_LS = Sp * expm1(p * log1p(dy_ls / y_s));
 
     // Iz is a sum, not a difference
-    out.x = 0.5f * dtcl_pow(y_l, p) + 0.5f * Mp;
+    out.x = 0.5f * pow(y_l, p) + 0.5f * Mp;
     out.y = 3.524000f * d_LM + 0.542708f * d_SM;
     out.z = 0.199076f * d_LS - 1.096799f * d_SM;
     out.w = 0.f;
@@ -451,8 +458,8 @@ static inline float4 JzAzBz_2_XYZ(const float4 JzAzBz)
   const float c1 = 0.8359375f; // 3424 / 2^12
   const float c2 = 18.8515625f; // 2413 / 2^7
   const float c3 = 18.6875f; // 2392 / 2^7
-  const float n_inv = 1.0f / 0.159301758f; // 2610 / 2^14
-  const float p_inv = 1.0f / 134.034375f; // 1.7 x 2523 / 2^5
+  const float n_inv = dtcl_recip(0.159301758f); // 2610 / 2^14
+  const float p_inv = dtcl_recip(134.034375f); // 1.7 x 2523 / 2^5
   const float d = -0.56f;
   const float d0 = 1.6295499532821566e-11f;
   const float4 MI[3] = { {  1.9242264357876067f, -1.0047923125953657f,  0.0376514040306180f, 0.0f },
@@ -492,10 +499,10 @@ static inline float4 JzAzBz_2_XYZ(const float4 JzAzBz)
 
 static inline float4 JzAzBz_to_JzCzhz(float4 JzAzBz)
 {
-  const float h = atan2(JzAzBz.z, JzAzBz.y) / DT_2PI_F;
+  const float h = fp32_div(atan2(JzAzBz.z, JzAzBz.y), DT_2PI_F);
   float4 JzCzhz;
   JzCzhz.x = JzAzBz.x;
-  JzCzhz.y = hypot(JzAzBz.y, JzAzBz.z);
+  JzCzhz.y = dt_fast_hypot(JzAzBz.y, JzAzBz.z);
   JzCzhz.z = (h >= 0.0f) ? h : 1.0f + h;
   JzCzhz.w = JzAzBz.w;
   return JzCzhz;
@@ -595,7 +602,7 @@ static inline float4 Yrg_to_LMS(const float4 Yrg)
 
   // denormalize to LMS
   const float denom = (0.68990272f * lms.x + 0.34832189f * lms.y);
-  const float a = (denom == 0.f) ? 0.f : Y / denom;
+  const float a = (denom == 0.f) ? 0.f : fp32_div(Y, denom);
   return lms * a;
 }
 
@@ -619,9 +626,9 @@ static inline float4 Yrg_to_Ych(const float4 Yrg)
   // -> grading RGB conversion.
   const float r = Yrg.y - 0.21902143f;
   const float g = Yrg.z - 0.54371398f;
-  const float c = hypot(g, r);
-  const float cos_h = c != 0.f ? r / c : 1.f;
-  const float sin_h = c != 0.f ? g / c : 0.f;
+  const float c = dt_fast_hypot(g, r);
+  const float cos_h = c != 0.f ? fp32_div(r, c) : 1.f;
+  const float sin_h = c != 0.f ? fp32_div(g, c) : 0.f;
   return (float4)(Y, c, cos_h, sin_h);
 }
 
@@ -648,8 +655,8 @@ static inline float4 dt_xyY_to_uvY(const float4 xyY)
   // Use it for "hue preserving" (as much as possible) gamut mapping in scene-referred space
   const float denominator = -2.f * xyY.x + 12.f * xyY.y + 3.f;
   float4 uvY;
-  uvY.x = 4.f * xyY.x / denominator; // u'
-  uvY.y = 9.f * xyY.y / denominator; // v'
+  uvY.x = fp32_div(4.f * xyY.x, denominator); // u'
+  uvY.y = fp32_div(9.f * xyY.y, denominator); // v'
   uvY.z = xyY.z;                     // Y
   uvY.w = xyY.w;
   return uvY;
@@ -666,8 +673,8 @@ static inline float4 dt_uvY_to_xyY(const float4 uvY)
   // Use it for "hue preserving" (as much as possible) gamut mapping in scene-referred space
   const float denominator = 6.0f * uvY.x - 16.f * uvY.y + 12.0f;
   float4 xyY;
-  xyY.x = 9.f * uvY.x / denominator; // x
-  xyY.y = 4.f * uvY.y / denominator; // y
+  xyY.x = fp32_div(9.f * uvY.x, denominator); // x
+  xyY.y = fp32_div(4.f * uvY.y, denominator); // y
   xyY.z = uvY.z;                     // Y
   xyY.w = uvY.w;
   return xyY;
@@ -681,7 +688,8 @@ static inline float4 dt_D65_XYZ_to_xyY(const float4 sXYZ)
   const float sum = XYZ.x + XYZ.y + XYZ.z;
   if(sum > 0.0f)
   {
-    xyY.xy = XYZ.xy / sum;
+    xyY.x = fp32_div(XYZ.x, sum);
+    xyY.y = fp32_div(XYZ.y, sum);
   }
   else
   {
@@ -701,105 +709,12 @@ static inline float4 dt_xyY_to_XYZ(const float4 xyY)
   float4 XYZ = 0.0f;
   if(xyY.y != 0.0f)
   {
-    XYZ.x = xyY.z * xyY.x / xyY.y;
+    XYZ.x = fp32_div(xyY.z * xyY.x, xyY.y);
     XYZ.y = xyY.z;
-    XYZ.z = xyY.z * (1.f - xyY.x - xyY.y) / xyY.y;
+    XYZ.z = fp32_div(xyY.z * (1.f - xyY.x - xyY.y), xyY.y);
   }
   XYZ.w = xyY.w;
   return XYZ;
-}
-
-// port src/common/chromatic_adaptation.h
-
-static inline float4 convert_XYZ_to_bradford_LMS(const float4 XYZ)
-{
-  // Warning : needs XYZ normalized with Y - you need to downscale before
-  const float4 XYZ_to_Bradford_LMS[3] = { {  0.8951f,  0.2664f, -0.1614f, 0.f },
-                                          { -0.7502f,  1.7135f,  0.0367f, 0.f },
-                                          {  0.0389f, -0.0685f,  1.0296f, 0.f } };
-
-  return matrix_dot(XYZ, XYZ_to_Bradford_LMS);
-}
-
-static inline float4 convert_bradford_LMS_to_XYZ(const float4 LMS)
-{
-  // Warning : output XYZ normalized with Y - you need to upscale later
-  const float4 Bradford_LMS_to_XYZ[3] = { {  0.9870f, -0.1471f,  0.1600f, 0.f },
-                                          {  0.4323f,  0.5184f,  0.0493f, 0.f },
-                                          { -0.0085f,  0.0400f,  0.9685f, 0.f } };
-
-  return matrix_dot(LMS, Bradford_LMS_to_XYZ);
-}
-
-static inline float4 convert_XYZ_to_CAT16_LMS(const float4 XYZ)
-{
-  // Warning : needs XYZ normalized with Y - you need to downscale before
-  const float4 XYZ_to_CAT16_LMS[3] = { {  0.401288f, 0.650173f, -0.051461f, 0.f },
-                                       { -0.250268f, 1.204414f,  0.045854f, 0.f },
-                                       { -0.002079f, 0.048952f,  0.953127f, 0.f } };
-
-  return matrix_dot(XYZ, XYZ_to_CAT16_LMS);
-}
-
-static inline float4 convert_CAT16_LMS_to_XYZ(const float4 LMS)
-{
-  // Warning : output XYZ normalized with Y - you need to upscale later
-  const float4 CAT16_LMS_to_XYZ[3] = { {  1.862068f, -1.011255f,  0.149187f, 0.f },
-                                       {  0.38752f ,  0.621447f, -0.008974f, 0.f },
-                                       { -0.015841f, -0.034123f,  1.049964f, 0.f } };
-
-  return matrix_dot(LMS, CAT16_LMS_to_XYZ);
-}
-
-static inline void bradford_adapt_D50(float4 *lms_in,
-                                      const float4 origin_illuminant,
-                                      const float p, const int full)
-{
-  // Bradford chromatic adaptation from origin to target D50 illuminant in LMS space
-  // p = powf(origin_illuminant[2] / D50[2], 0.0834f) needs to be precomputed for performance,
-  // since it is independent from current pixel values
-  // origin illuminant need also to be precomputed to LMS
-
-  // Precomputed D50 primaries in Bradford LMS for ICC transforms
-  const float4 D50 = { 0.996078f, 1.020646f, 0.818155f, 0.f };
-
-  if(full)
-  {
-    float4 temp = *lms_in / origin_illuminant;
-
-    // use linear Bradford if B is negative
-    temp.z = (temp.z > 0.f) ? pow(temp.z, p) : temp.z;
-
-    *lms_in = D50 * temp;
-  }
-  else
-    *lms_in *= D50 / origin_illuminant;
-}
-
-static inline void CAT16_adapt_D50(float4 *lms_in,
-                                   const float4 origin_illuminant,
-                                   const float D, const int full)
-{
-  // CAT16 chromatic adaptation from origin to target D50 illuminant in LMS space
-  // D is the coefficient of adaptation, depending of the surround lighting
-  // origin illuminant need also to be precomputed to LMS
-
-  // Precomputed D50 primaries in CAT16 LMS for ICC transforms
-  const float4 D50 = { 0.994535f, 1.000997f, 0.833036f, 0.f };
-
-  if(full) *lms_in *= D50 / origin_illuminant;
-  else *lms_in *= (D * D50 / origin_illuminant + 1.f - D);
-}
-
-static inline void XYZ_adapt_D50(float4 *lms_in,
-                                 const float4 origin_illuminant)
-{
-  // XYZ chromatic adaptation from origin to target D65 illuminant in XYZ space
-  // origin illuminant need also to be precomputed to XYZ
-
-  // Precomputed D50 primaries in XYZ for camera WB adjustment
-  const float4 D50 = { 0.9642119944211994f, 1.0f, 0.8251882845188288f, 0.f };
-  *lms_in *= D50 / origin_illuminant;
 }
 
 static inline float4 gamut_check_Yrg(float4 Ych)
@@ -817,15 +732,15 @@ static inline float4 gamut_check_Yrg(float4 Ych)
 
   if(Yrg.y < 0.f)
   {
-    max_c = fmin(-D65_r / cos_h, max_c);
+    max_c = fmin(fp32_div(-D65_r, cos_h), max_c);
   }
   if(Yrg.z < 0.f)
   {
-    max_c = fmin(-D65_g / sin_h, max_c);
+    max_c = fmin(fp32_div(-D65_g, sin_h), max_c);
   }
   if(Yrg.y + Yrg.z > 1.f)
   {
-    max_c = fmin((1.f - D65_r - D65_g) / (cos_h + sin_h), max_c);
+    max_c = fmin(fp32_div(1.f - D65_r - D65_g, cos_h + sin_h), max_c);
   }
 
   // Overwrite chroma with the sanitized value and
@@ -849,12 +764,12 @@ static inline float4 gamut_check_Yrg(float4 Ych)
 static inline float Y_to_dt_UCS_L_star(const float Y)
 {
   const float Y_hat = pow(Y, 0.631651345306265f);
-  return DT_UCS_L_STAR_RANGE * Y_hat / (Y_hat + 1.12426773749357f);
+  return fp32_div(DT_UCS_L_STAR_RANGE * Y_hat, Y_hat + 1.12426773749357f);
 }
 
 static inline float dt_UCS_L_star_to_Y(const float L_star)
 {
-  return pow((1.12426773749357f * L_star / (DT_UCS_L_STAR_RANGE - L_star)), 1.5831518565279648f);
+  return pow(fp32_div(1.12426773749357f * L_star, DT_UCS_L_STAR_RANGE - L_star), 1.5831518565279648f);
 }
 
 static inline float2 xyY_to_dt_UCS_UV(const float4 xyY)
@@ -895,7 +810,7 @@ static inline float4 xyY_to_dt_UCS_JCH(const float4 xyY, const float L_white)
 
   // should be JCH[0] = powf(L_star / L_white), cz) but we treat only the case where cz = 1
   return (float4)(L_star / L_white,
-                  15.932993652962535f * pow(L_star, 0.6523997524738018f) * pow(M2, 0.6007557017508491f) / L_white,
+                  fp32_div((15.932993652962535f * pow(L_star, 0.6523997524738018f)) * pow(M2, 0.6007557017508491f), L_white),
                   atan2(UV_star_prime.y, UV_star_prime.x),
                   0.0f);
 }
@@ -919,7 +834,7 @@ static inline float4 dt_UCS_JCH_to_xyY(const float4 JCH, const float L_white)
   // this leads to more stability for extremely bright parts as we avoid single float precision overflows
   const float L_star = clamp(JCH.x * L_white, 0.f, DT_UCS_L_STAR_UPPER_LIMIT);
   const float M = L_star != 0.f
-    ? pow(JCH.y * L_white / (15.932993652962535f * dtcl_pow(L_star, 0.6523997524738018f)), 0.8322850678616855f)
+    ? pow(fp32_div(JCH.y * L_white, 15.932993652962535f * dtcl_pow(L_star, 0.6523997524738018f)), 0.8322850678616855f)
     : 0.f;
 
   const float U_star_prime = M * cos(JCH.z);
@@ -995,7 +910,7 @@ static inline float4 dt_UCS_LUV_to_JCH(const float L_star, const float L_white, 
 {
   const float M2 = UV_star_prime.x * UV_star_prime.x + UV_star_prime.y * UV_star_prime.y; // square of colorfulness M
   return (float4)(L_star / L_white,
-                  15.932993652962535f * pow(L_star, 0.6523997524738018f) * pow(M2, 0.6007557017508491f) / L_white,
+                  fp32_div((15.932993652962535f * pow(L_star, 0.6523997524738018f)) * pow(M2, 0.6007557017508491f), L_white),
                   atan2(UV_star_prime.y, UV_star_prime.x),
                   0.0f);
 }
@@ -1005,7 +920,7 @@ static inline float soft_clip(const float x, const float soft_threshold, const f
   // use an exponential soft clipping above soft_threshold
   // hard threshold must be > soft threshold
   const float norm = hard_threshold - soft_threshold;
-  return (x > soft_threshold) ? soft_threshold + (1.f - exp(-(x - soft_threshold) / norm)) * norm : x;
+  return (x > soft_threshold) ? soft_threshold + (1.f - exp(-fp32_div(x - soft_threshold, norm))) * norm : x;
 }
 
 static inline float lookup_gamut(global const float *gamut_lut, const float x)
@@ -1013,7 +928,7 @@ static inline float lookup_gamut(global const float *gamut_lut, const float x)
 
   // Linearly interpolate the value of the gamut LUT at the hue angle in radians.
   // convert in LUT coordinate
-  const float x_test = (float)LUT_ELEM * (x + M_PI_F) / DT_2PI_F;
+  const float x_test = precise_div((float)LUT_ELEM * (x + M_PI_F), DT_2PI_F);
 
   // find the 2 closest integer coordinates (next/previous)
   const float x_prev = floor(x_test);
@@ -1028,6 +943,8 @@ static inline float lookup_gamut(global const float *gamut_lut, const float x)
   const float y_prev = gamut_lut[xi];
 
   // return y_prev if we are on the same integer LUT element or do linear interpolation
-  return y_prev + ((xi != xii) ? (x_test - x_prev) * (gamut_lut[xii] - y_prev) : 0.0f);
+  return (xi != xii)
+    ? dt_mix(y_prev, gamut_lut[xii], x_test - x_prev)
+    : y_prev;
 }
 

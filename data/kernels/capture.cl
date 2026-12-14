@@ -17,6 +17,7 @@
 */
 
 #include "common.h"
+#pragma OPENCL FP_CONTRACT OFF
 
 #define CAPTURE_KERNEL_ALIGN 32
 #define CAPTURE_YMIN 0.001f
@@ -164,7 +165,7 @@ __kernel void kernel_9x9_div(global float *in,
       }
     }
   }
-  out[i] = fp32_div(luminance[i], fmax(val, CAPTURE_YMIN));
+  out[i] = precise_div(luminance[i], fmax(val, CAPTURE_YMIN));
 }
 
 static float _mask_dilated(global float *in, const int w1)
@@ -226,9 +227,10 @@ __kernel void prepare_blend(__read_only image2d_t cfa,
 __kernel void modify_blend(global float *blend,
                            global float *Yold,
                            global float *luminance,
-                           const float dthresh,
+                           const float offset,
                            const int width,
-                           const int height)
+                           const int height,
+                           const float cv_min2)
 {
   const int icol = get_global_id(0);
   const int irow = get_global_id(1);
@@ -236,10 +238,6 @@ __kernel void modify_blend(global float *blend,
 
   const int row = clamp(irow, 2, height-3);
   const int col = clamp(icol, 2, width-3);
-
-  const float threshold = 0.6f * fsquare(dthresh);
-  const float tscale = 200.0f;
-  const float offset = -2.5f + tscale * threshold / 2.0f;
 
   float sum = 0.0f;
   float sum_sq = 0.0f;
@@ -262,15 +260,20 @@ __kernel void modify_blend(global float *blend,
     sum += delta;
     sum_sq += delta*delta;
   }
-  const float mean_delta = fp32_div(sum, 21.0f);
+  const float mean_delta = sum * 0x1.861862p-5f; // / 21.0f and below
   const float mean = fmax(NORM_MIN, reference + mean_delta);
-  const float variance = fmax(0.0f, fp32_div(sum_sq, 21.0f) - mean_delta * mean_delta);
-  const float modified_coef_variation = sqrt(fp32_div(variance, mean));
-
-  const float t = log(1.0f + modified_coef_variation);
-  const float weight = fp32_div(1.0f, 1.0f + exp(offset - tscale * t));
+  const float variance = fmax(0.0f, sum_sq * 0x1.861862p-5f - mean_delta * mean_delta);
+  const float vm = fp32_div(variance, mean);
+  float bval = 0.0f;
   const int k = mad24(irow, width, icol);
-  blend[k] = clipf(blend[k] * 1.01011f * (weight - 0.01f));
+  if(vm >= cv_min2)
+  {
+    const float modified_coef_variation = sqrt_refined(vm);
+    const float t = fastlog(1.0f + modified_coef_variation);
+    const float weight = dtcl_recip(1.0f + dt_fast_expf(offset - 200.0f * t));
+    bval = clipf(blend[k] * 1.01011f * (weight - 0.01f));
+  }
+  blend[k] = bval;
   luminance[k] = Yold[k];
 }
 
@@ -282,7 +285,7 @@ __kernel void final_blend(global float *blendmask,
   if(k >= pixels) return;
 
   const float diff = unblurred[k] - blendmask[k];
-  const float w_tmp2 = fp32_div(1.0f, (1.0f + exp(5.0f - 10.0f * diff)));
+  const float w_tmp2 = dtcl_recip(1.0f + exp(5.0f - 10.0f * diff));
   blendmask[k] = clipf(w_tmp2 * unblurred[k] + (1.0f - w_tmp2) * blendmask[k]);
 }
 
@@ -323,7 +326,7 @@ __kernel void capture_result( __read_only image2d_t in,
   if(blendmask[k] > 0.0f)
   {
     const float mixer = clipf(blendmask[k]);
-    const float luminance_new = mix(luminance[k], tmp[k], mixer);
+    const float luminance_new = dt_mix(luminance[k], tmp[k], mixer);
     const float lumcorr = fp32_div(luminance_new, fmax(luminance[k], CAPTURE_YMIN));
     pix *= (float4)lumcorr;
   }

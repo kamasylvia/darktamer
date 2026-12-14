@@ -17,6 +17,7 @@
 */
 
 #include "common.h"
+#pragma OPENCL FP_CONTRACT ON
 
 float4
 image_to_grid(
@@ -28,18 +29,6 @@ image_to_grid(
     clamp(p.x/sigma.x, 0.0f, size.x-1.0f),
     clamp(p.y/sigma.y, 0.0f, size.y-1.0f),
     clamp(p.z/sigma.z, 0.0f, size.z-1.0f), 0.0f);
-}
-
-kernel void
-zero(
-    global float *grid,
-    const  int    width,
-    const  int    height)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-  if(x >= width || y >= height) return;
-  grid[x + width*y] = 0.0f;
 }
 
 kernel void

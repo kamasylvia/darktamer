@@ -312,7 +312,7 @@ static float _lerp_u_lut(const float *const lut, const float v)
   const float f = ft - t;
   const float l1 = lut[t];
   const float l2 = lut[t + 1];
-  return l1 * (1.0f - f) + l2 * f;
+  return mixf(l1, l2, f);
 }
 
 // call only if sure that v<1.0
@@ -327,7 +327,7 @@ static float _lerp_lut(const float *const lut, const float v)
   const float f = ft - t;
   const float l1 = lut[t];
   const float l2 = lut[t + 1];
-  return l1 * (1.0f - f) + l2 * f;
+  return mixf(l1, l2, f);
 }
 
 #ifdef HAVE_OPENCL
@@ -607,7 +607,7 @@ static inline gboolean _out_of_gamut(const float *const v,
   float scale[3] = { d->gamut_scale[0], d->gamut_scale[1], d->gamut_scale[2] };
   if(d->hdr_transfer == DT_HDR_PQ)
   {
-    for(int c = 0; c < 3; c++) scale[c] = DT_HDR_REFERENCE_WHITE_NITS / DT_HDR_PQ_PEAK_NITS;
+    for(int c = 0; c < 3; c++) scale[c] = DT_HDR_PQ_WHITE_SCALE;
   }
   else if(d->hdr_transfer != DT_HDR_NONE)
   {
@@ -967,7 +967,7 @@ static void _gamut_mark(dt_iop_colorout_data_t *d,
 static float _output_headroom(const dt_dev_pixelpipe_t *const pipe,
                               const dt_iop_order_iccprofile_info_t *const info)
 {
-  return fmaxf(pipe->output.image.headroom, dt_ioppr_profile_headroom(info->type));
+  return dt_ioppr_pipe_output_headroom(pipe, info->type);
 }
 
 // colorout filtered out: the pixels stay in the working RGB, which the run

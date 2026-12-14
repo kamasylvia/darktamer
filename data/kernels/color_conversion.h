@@ -18,7 +18,7 @@
 
 #include "common.h"
 #include "colorspace.h"
-#include "hdr-transfer.h"
+#include "hdr_transfer.h"
 
 // must be in synch with dt_iop_colorspace_type_t in colorspaces.h
 typedef enum dt_iop_colorspace_type_t
@@ -60,9 +60,9 @@ static inline float lerp_lookup_unbounded(const float x, read_only image2d_t lut
       const float f = ft - t;
       const int2 p1 = (int2)((t & 0xff), (t >> 8) + n_lut * 256);
       const int2 p2 = (int2)(((t + 1) & 0xff), ((t + 1) >> 8) + n_lut * 256);
-      const float l1 = read_imagef(lut, sampleri, p1).x;
-      const float l2 = read_imagef(lut, sampleri, p2).x;
-      return l1 * (1.0f - f) + l2 * f;
+      const float l1 = Areadsingle(lut, p1.x, p1.y);
+      const float l2 = Areadsingle(lut, p2.x, p2.y);
+      return dt_mix(l1, l2, f);
     }
     else return unbounded_coeffs[1] * dtcl_pow(x*unbounded_coeffs[0], unbounded_coeffs[2]);
   }
@@ -73,7 +73,7 @@ static inline float lookup(read_only image2d_t lut, const float x)
 {
   const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
   const int2 p = (int2)((xi & 0xff), (xi >> 8));
-  return read_imagef(lut, sampleri, p).x;
+  return Areadsingle(lut, p.x, p.y);
 }
 
 static inline float lookup_unbounded(read_only image2d_t lut, const float x, constant const float *const a)
@@ -86,7 +86,7 @@ static inline float lookup_unbounded(read_only image2d_t lut, const float x, con
     {
       const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
       const int2 p = (int2)((xi & 0xff), (xi >> 8));
-      return read_imagef(lut, sampleri, p).x;
+      return Areadsingle(lut, p.x, p.y);
     }
     else return a[1] * dtcl_pow(x*a[0], a[2]);
   }
@@ -101,11 +101,11 @@ static inline float lookup_unbounded_last_node(read_only image2d_t lut, const fl
 {
   if(a[0] >= 0.0f)
   {
-    if(x < 1.0f / a[0])
+    if(x < dtcl_recip(a[0]))
     {
       const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
       const int2 p = (int2)((xi & 0xff), (xi >> 8));
-      return read_imagef(lut, sampleri, p).x;
+      return Areadsingle(lut, p.x, p.y);
     }
     else return a[1] * dtcl_pow(x*a[0], a[2]);
   }

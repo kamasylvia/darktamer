@@ -443,7 +443,7 @@ lookup_unbounded(read_only image2d_t lut, const float x, global float *a)
     {
       const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
       const int2 p = (int2)((xi & 0xff), (xi >> 8));
-      return read_imagef(lut, sampleri, p).x;
+      return Areadsingle(lut, p.x, p.y);
     }
     else return a[1] * dtcl_pow(x*a[0], a[2]);
   }
@@ -460,7 +460,7 @@ lowpass_mix(read_only image2d_t in, write_only image2d_t out, unsigned int width
 
   if(x >= width || y >= height) return;
 
-  float4 i = read_imagef(in, sampleri, (int2)(x, y));
+  float4 i = readpixel(in, x, y);
   float4 o;
 
   const float4 Labmin = unbound ? (float4)(-INFINITY, -INFINITY, -INFINITY, -INFINITY) : (float4)(0.0f, -128.0f, -128.0f, 0.0f);
@@ -489,8 +489,8 @@ overlay(const float4 in_a, const float4 in_b, const float opacity, const float t
   const float halfmax = 0.5f;
   const float doublemax = 2.0f;
 
-  float4 a = in_a / scale;
-  float4 b = in_b / scale;
+  float4 a = fp32_div_4(in_a, scale);
+  float4 b = fp32_div_4(in_b, scale);
 
 
   float opacity2 = opacity*opacity;
@@ -500,8 +500,8 @@ overlay(const float4 in_a, const float4 in_b, const float opacity, const float t
     float la = unbound.x ? a.x : clamp(a.x, lmin, lmax);
     float lb = (b.x - halfmax) * sign(opacity)*sign(lmax - la) + halfmax;
     lb = unbound.w ? lb : clamp(lb, lmin, lmax);
-    float lref = copysign(fabs(la) > low_approximation ? 1.0f/fabs(la) : 1.0f/low_approximation, la);
-    float href = copysign(fabs(1.0f - la) > low_approximation ? 1.0f/fabs(1.0f - la) : 1.0f/low_approximation, 1.0f - la);
+    float lref = copysign(fabs(la) > low_approximation ? dtcl_recip(fabs(la)) : dtcl_recip(low_approximation), la);
+    float href = copysign(fabs(1.0f - la) > low_approximation ? dtcl_recip(fabs(1.0f - la)) : dtcl_recip(low_approximation), 1.0f - la);
 
 
     float chunk = opacity2 > 1.0f ? 1.0f : opacity2;
@@ -546,26 +546,26 @@ shadows_highlights_mix(read_only image2d_t in, read_only image2d_t mask, write_o
 
   if(x >= width || y >= height) return;
 
-  float4 io = readpixel(in, x, y);
+  float4 io = Areadpixel(in, x, y);
   float w = io.w;
   float4 m = (float4)0.0f;
   float xform;
   int4 unbound;
 
   /* blurred, inverted and desaturaed mask in m */
-  m.x = 100.0f - readsingle(mask, x, y);
+  m.x = 100.0f - Areadsingle(mask, x, y);
 
   /* white point adjustment */
-  io.x = io.x > 0.0f ? io.x/whitepoint : io.x;
-  m.x = m.x > 0.0f ? m.x/whitepoint : m.x;
+  io.x = io.x > 0.0f ? fp32_div(io.x, whitepoint) : io.x;
+  m.x = m.x > 0.0f ? fp32_div(m.x, whitepoint) : m.x;
 
   /* overlay highlights */
-  xform = clipf(1.0f - 0.01f * m.x/(1.0f-compress));
+  xform = clipf(1.0f - fp32_div(0.01f * m.x, 1.0f-compress));
   unbound = (int4)(flags & UNBOUND_HIGHLIGHTS_L, flags & UNBOUND_HIGHLIGHTS_A, flags & UNBOUND_HIGHLIGHTS_B, unbound_mask);
   io = overlay(io, m, -highlights, xform, 1.0f - highlights_ccorrect, unbound, low_approximation);
 
   /* overlay shadows */
-  xform = clipf(0.01f * m.x/(1.0f-compress) - compress/(1.0f-compress));
+  xform = clipf(fp32_div(0.01f * m.x, 1.0f-compress) - fp32_div(compress, 1.0f-compress));
   unbound = (int4)(flags & UNBOUND_SHADOWS_L, flags & UNBOUND_SHADOWS_A, flags & UNBOUND_SHADOWS_B, unbound_mask);
   io = overlay(io, m, shadows, xform, shadows_ccorrect, unbound, low_approximation);
 

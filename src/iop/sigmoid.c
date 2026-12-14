@@ -80,7 +80,7 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  typedef struct dt_iop_sigmoid_params_v2_t
+  typedef struct dt_iop_sigmoid_params_v3_t
   {
     float middle_grey_contrast;
     float contrast_skewness;
@@ -114,9 +114,12 @@ int legacy_params(dt_iop_module_t *self,
       float hue_preservation;
     } dt_iop_sigmoid_params_v1_t;
 
-    // Copy the common part of the params struct
+    // Copy the common part of the params struct. Through a pointer, not a
+    // bare sizeof, so that the struct stays in the debug info, where
+    // tools/check-iop-legacy-params.py compares it with stored history
+    const dt_iop_sigmoid_params_v1_t *o = old_params;
     dt_iop_sigmoid_params_v3_t *n = calloc(1, sizeof(dt_iop_sigmoid_params_v3_t));
-    memcpy(n, old_params, sizeof(dt_iop_sigmoid_params_v1_t));
+    memcpy(n, o, sizeof(*o));
 
     *new_params = n;
     *new_params_size = sizeof(dt_iop_sigmoid_params_v3_t);
@@ -144,9 +147,10 @@ int legacy_params(dt_iop_module_t *self,
       float blue_rotation;
       float purity;
     } dt_iop_sigmoid_params_v2_t;
-    // Copy the common part of the params struct
+    // Copy the common part of the params struct, through a pointer as for v1
+    const dt_iop_sigmoid_params_v2_t *o = old_params;
     dt_iop_sigmoid_params_v3_t *n = calloc(1, sizeof(dt_iop_sigmoid_params_v3_t));
-    memcpy(n, old_params, sizeof(dt_iop_sigmoid_params_v2_t));
+    memcpy(n, o, sizeof(*o));
 
     *new_params = n;
     *new_params_size = sizeof(dt_iop_sigmoid_params_v3_t);
@@ -541,7 +545,7 @@ static const dt_iop_order_iccprofile_info_t * _get_base_profile(dt_develop_t *de
 DT_OMP_DECLARE_SIMD()
 static inline void _desaturate_negative_values(const dt_aligned_pixel_t pix_in, dt_aligned_pixel_t pix_out)
 {
-  const float pixel_average = fmaxf((pix_in[0] + pix_in[1] + pix_in[2]) / 3.0f, 0.0f);
+  const float pixel_average = fmaxf(DT_ONE_THIRD * (pix_in[0] + pix_in[1] + pix_in[2]), 0.0f);
   const float min_value = min3f(pix_in);
   const float saturation_factor = min_value < 0.0f ? -pixel_average / (min_value - pixel_average) : 1.0f;
   for_each_channel(c, aligned(pix_in, pix_out))
@@ -639,7 +643,7 @@ void process_loglogistic_rgb_ratio(const dt_iop_sigmoid_data_t *d,
     _desaturate_negative_values(pix_in, pix_in_strict_positive);
 
     // Preserve color ratios by applying the tone curve on a luma estimate and then scale the RGB tripplet uniformly
-    const float luma = (pix_in_strict_positive[0] + pix_in_strict_positive[1] + pix_in_strict_positive[2]) / 3.0f;
+    const float luma = DT_ONE_THIRD * (pix_in_strict_positive[0] + pix_in_strict_positive[1] + pix_in_strict_positive[2]);
     const float mapped_luma
         = _generalized_loglogistic_sigmoid(luma, white_target, paper_exp, film_fog, contrast_power, skew_power);
 

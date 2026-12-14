@@ -1103,10 +1103,9 @@ static float _get_autoscale_lf(dt_iop_module_t *self,
 
 // lensfun is asked only at every step-th pixel, and the pixels in between
 // are interpolated bilinearly, on the CPU and in OpenCL alike. This removes
-// the per-pixel lensfun work and upload of the OpenCL path, and the up to
-// ~0.3 px error of lensfun's row calls on x86. The step is halved while the
-// interpolation misses lensfun's own values at sampled cell centers by more
-// than the tolerance.
+// the per-pixel lensfun work and upload of the OpenCL path. The step is
+// halved while the interpolation misses lensfun's own values at sampled cell
+// centers by more than the tolerance.
 #define LENS_GRID_STEP 8
 #define LENS_GRID_TOL_COORD 0.01f
 #define LENS_GRID_TOL_VIG 1e-4f
@@ -1130,7 +1129,10 @@ static inline void _lens_grid_eval(const lfModifier *modifier,
     for(int k = 0; k < 4 * n; k++) out[k] *= 2.0f;
   }
   else
-    modifier->ApplySubpixelGeometryDistortion(x, y, n, 1, out);
+    // lensfun's coordinates for a whole row are off by up to ~0.3 px from
+    // the ones it gives for single pixels, so ask for one pixel at a time
+    for(int k = 0; k < n; k++)
+      modifier->ApplySubpixelGeometryDistortion(x + k, y, 1, 1, out + 6 * k);
 }
 
 static inline gboolean _lens_coords_finite(const lfModifier *modifier,
@@ -1686,6 +1688,7 @@ static int _process_cl_lf(dt_iop_module_t *self,
   int modflags;
   int ldkernel = -1;
   const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const int show_mask = (piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) != 0;
 
   if(!d->lens || !d->lens->Maker || d->crop <= 0.0f)
   {
@@ -1754,7 +1757,7 @@ static int _process_cl_lf(dt_iop_module_t *self,
          CLARG(iwidth), CLARG(iheight),
          CLARG(roi_in_x), CLARG(roi_in_y),
          CLARG(dev_coords), CLARG((d->do_nan_checks)),
-         CLARG(coord_step), CLARG(coord_gwidth));
+         CLARG(coord_step), CLARG(coord_gwidth), CLARG(show_mask));
       if(err != CL_SUCCESS) goto error;
     }
     else
@@ -1811,7 +1814,7 @@ static int _process_cl_lf(dt_iop_module_t *self,
          CLARG(iwidth), CLARG(iheight),
          CLARG(roi_in_x), CLARG(roi_in_y),
          CLARG(dev_coords), CLARG((d->do_nan_checks)),
-         CLARG(coord_step), CLARG(coord_gwidth));
+         CLARG(coord_step), CLARG(coord_gwidth), CLARG(show_mask));
     }
     else
     {
@@ -2281,7 +2284,7 @@ static void _preprocess_vignette(dt_iop_module_t *self,
 
   const float w2 = 0.5f * roi->scale * piece->buf_in.width;
   const float h2 = 0.5f * roi->scale * piece->buf_in.height;
-  const float inv_maxr = 1.0f / _radius_hypotf(w2, h2);
+  const float inv_maxr = 1.0f / hypotf_refined(w2, h2);
   const float strength = 2.0f * d->v_strength;
   const float *spline = d->vigspline;
 
@@ -2293,7 +2296,7 @@ static void _preprocess_vignette(dt_iop_module_t *self,
       const size_t idx = 4 * (size_t)(row * roi->width + col);
       const float dx = ((float)(roi->x + col) - w2);
       const float dy = ((float)(roi->y + row) - h2);
-      const float radius = _radius_hypotf(dx, dy) * inv_maxr;
+      const float radius = hypotf_refined(dx, dy) * inv_maxr;
       const float val = MAX(0.0f, strength * _calc_vignette_spline(radius, spline));
 
       for_three_channels(c)
@@ -2787,7 +2790,7 @@ static int _init_coeffs_md_v2(const dt_image_t *img,
   const float iwd2 = 0.5f * img->p_width;
   const float iht2 = 0.5f * img->p_height;
 
-  const float r = _radius_hypotf(iwd2, iht2);
+  const float r = hypotf_refined(iwd2, iht2);
   const float sr = MIN(iwd2, iht2);
   const float srr = sr / r;
 
@@ -2981,7 +2984,7 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
   const float h2 = 0.5f * piece->buf_in.height;
-  const float r = 1.0f / _radius_hypotf(w2, h2);
+  const float r = 1.0f / hypotf_refined(w2, h2);
 
   for(size_t i = 0; i < 2*points_count; i += 2)
   {
@@ -2994,7 +2997,7 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
       const float cy = (p2 - h2) * inv_scale_md;
       const float dr =
         _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                   d->nc, r * _radius_hypotf(cx, cy));
+                                   d->nc, r * hypotf_refined(cx, cy));
 
       const float dist1 = points[i] - (dr*cx + w2);
       const float dist2 = points[i + 1] - (dr*cy + h2);
@@ -3027,7 +3030,7 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
   const float h2 = 0.5f * piece->buf_in.height;
-  const float r = 1.0f / _radius_hypotf(w2, h2);
+  const float r = 1.0f / hypotf_refined(w2, h2);
 
   for(size_t i = 0; i < 2*points_count; i += 2)
   {
@@ -3035,7 +3038,7 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
     const float cy = (points[i + 1] - h2) * inv_scale_md;
     const float dr =
       _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                 d->nc, r * _radius_hypotf(cx, cy));
+                                 d->nc, r * hypotf_refined(cx, cy));
 
     points[i] = dr*cx + w2;
     points[i + 1] = dr*cy + h2;
@@ -3061,7 +3064,7 @@ static void _distort_mask_md(dt_iop_module_t *self,
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * roi_in->scale * piece->buf_in.width;
   const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
-  const float r = 1.0f / _radius_hypotf(w2, h2);
+  const float r = 1.0f / hypotf_refined(w2, h2);
 
   const float limw = roi_in->width - 1;
   const float limh = roi_in->height - 1;
@@ -3077,7 +3080,7 @@ static void _distort_mask_md(dt_iop_module_t *self,
       const float cy = (roi_out->y + y - h2) * inv_scale_md;
       const float dr =
         _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                   d->nc, r*_radius_hypotf(cx, cy));
+                                   d->nc, r*hypotf_refined(cx, cy));
       const float xs = CLAMP(fmaf(dr, cx, w2) - roi_in->x, 0.0f, limw);
       const float ys = CLAMP(fmaf(dr, cy, h2) - roi_in->y, 0.0f, limh);
       out[y * roi_out->width + x] = CLIP(dt_interpolation_compute_sample(interpolation, in,
@@ -3104,7 +3107,7 @@ static void _process_md(dt_iop_module_t *self,
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * roi_in->scale * piece->buf_in.width;
   const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
-  const float r = 1.0f / _radius_hypotf(w2, h2);
+  const float r = 1.0f / hypotf_refined(w2, h2);
 
   const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
   const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
@@ -3131,7 +3134,7 @@ static void _process_md(dt_iop_module_t *self,
         const float cy = roi_in->y + y - h2;
         const float sf =
           _interpolate_linear_spline(d->knots_vig, d->vig,
-                                     d->nc, r*_radius_hypotf(cx, cy));
+                                     d->nc, r*hypotf_refined(cx, cy));
 
         for_each_channel(c)
           buf[idx + c] /= MAX(1e-4f, sf);
@@ -3153,7 +3156,7 @@ static void _process_md(dt_iop_module_t *self,
       const float cx = (roi_out->x + x - w2) * inv_scale_md;
       const float cy = (roi_out->y + y - h2) * inv_scale_md;
 
-      const float radius = r*_radius_hypotf(cx, cy);
+      const float radius = r*hypotf_refined(cx, cy);
 
       for_each_channel(c)
       {
@@ -3196,7 +3199,7 @@ static int _process_cl_md(dt_iop_module_t *self,
 
   const float w2 = 0.5f * roi_in->scale * piece->buf_in.width;
   const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
-  const float r = 1.0f / _radius_hypotf(w2, h2);
+  const float r = 1.0f / hypotf_refined(w2, h2);
   const int knots = d->nc;
 
   const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
@@ -3269,7 +3272,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
   const float orig_h = roi_in->scale * piece->buf_in.height;
   const float w2 = 0.5f * orig_w;
   const float h2 = 0.5f * orig_h;
-  const float r = 1.0f / _radius_hypotf(w2, h2);
+  const float r = 1.0f / hypotf_refined(w2, h2);
 
   const int xoff = roi_in->x;
   const int yoff = roi_in->y;
@@ -3293,7 +3296,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
       {
         const float dr = _interpolate_linear_spline(d->knots_dist,
                                                     d->cor_rgb[c], d->nc,
-                                                    r*_radius_hypotf(cx, cy));
+                                                    r*hypotf_refined(cx, cy));
         const float xs = dr*cx + w2;
         const float ys = dr*cy + h2;
         xm = MIN(xm, xs);
@@ -3315,7 +3318,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
       {
         const float dr = _interpolate_linear_spline(d->knots_dist,
                                                     d->cor_rgb[c], d->nc,
-                                                    r*_radius_hypotf(cx, cy));
+                                                    r*hypotf_refined(cx, cy));
         const float xs = dr*cx + w2;
         const float ys = dr*cy + h2;
         xm = MIN(xm, xs);
@@ -3419,7 +3422,7 @@ cl_int _preprocess_vignette_cl(dt_iop_module_t *self,
 
   const float w2 = 0.5f * roi->scale * piece->buf_in.width;
   const float h2 = 0.5f * roi->scale * piece->buf_in.height;
-  const float inv_maxr = 1.0f / _radius_hypotf(w2, h2);
+  const float inv_maxr = 1.0f / hypotf_refined(w2, h2);
   const float strength = 2.0f * d->v_strength;
   const int splinesize = VIGSPLINES;
 

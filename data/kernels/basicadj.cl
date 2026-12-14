@@ -34,7 +34,7 @@ float get_lut_gamma(const float x, const float gamma, read_only image2d_t lut)
   {
     const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
     const int2 p = (int2)((xi & 0xff), (xi >> 8));
-    return read_imagef(lut, sampleri, p).x;
+    return Areadsingle(lut, p.x, p.y);
   }
 }
 
@@ -53,7 +53,7 @@ float get_lut_contrast(const float x, const float contrast, const float middle_g
   {
     const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
     const int2 p = (int2)((xi & 0xff), (xi >> 8));
-    return read_imagef(lut, sampleri, p).x;
+    return Areadsingle(lut, p.x, p.y);
   }
 }
 
@@ -104,7 +104,7 @@ basicadj(read_only image2d_t in, write_only image2d_t out, const int width, cons
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
+  float4 pixel = readpixel(in, x, y);
   const float w = pixel.w;
 
   // exposure
@@ -154,7 +154,7 @@ basicadj(read_only image2d_t in, write_only image2d_t out, const int width, cons
   // saturation
   if(process_saturation_vibrance)
   {
-    const float average = (pixel.x + pixel.y + pixel.z) / 3;
+    const float average = mean3(pixel);
     const float delta = fast_length(pixel - average);
     const float P = vibrance * (1 - dtcl_pow(delta, fabs(vibrance)));
     pixel = average + (saturation + P) * (pixel - average);

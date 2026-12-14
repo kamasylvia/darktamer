@@ -14,6 +14,11 @@ DT_LIB=$RES/lib/darktable
 
 echo "== 1. sync share/darktable data =="
 rsync -a "$BUILD/share/darktable/" "$RES/share/darktable/"
+# translations live beside the data dir, not inside it: without this the bundle
+# keeps the catalogue it shipped with and new strings never appear
+if [ -d "$BUILD/share/locale" ]; then
+  rsync -a "$BUILD/share/locale/" "$RES/share/locale/"
+fi
 
 echo "== 2. copy binaries + libs =="
 cp "$BUILD/bin/darktable"        "$APP/Contents/MacOS/darktable-bin"
@@ -26,6 +31,17 @@ cd "$BUILD/lib/darktable"
 find plugins views -name "*.so" | while read -r f; do
   mkdir -p "$DT_LIB/$(dirname "$f")"
   cp "$f" "$DT_LIB/$f"
+done
+# drop plugins the build no longer produces. A module removed from the source
+# tree leaves its .so behind, and darktable happily loads it: the retired
+# `skinmask` iop did exactly that after it was deleted, and its stale code
+# fought with the mask elements that replaced it.
+find "$DT_LIB/plugins" "$DT_LIB/views" -name "*.so" | while read -r f; do
+  rel="${f#$DT_LIB/}"
+  if [ ! -f "$BUILD/lib/darktable/$rel" ]; then
+    echo "  - stale plugin, removing: $rel"
+    rm -f "$f"
+  fi
 done
 cd /
 

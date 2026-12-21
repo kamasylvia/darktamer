@@ -111,13 +111,14 @@ static void dwt_get_image_layer(float *const layer, dwt_params_t *const p)
 
 // first, "vertical" pass of wavelet decomposition
 static void dwt_decompose_vert(float *const restrict out, const float *const restrict in,
-                               const size_t height, const size_t width, const size_t lev)
+                               const size_t height, const size_t width, const size_t scale)
 {
-  const size_t vscale = MIN(1 << lev, height-1);
+  const size_t vscale = MIN(scale, height-1);
   DT_OMP_FOR()
   for(int rowid = 0; rowid < height ; rowid++)
   {
-    const size_t row = dwt_interleave_rows(rowid,height,vscale);
+    // a zero stride (scale below one pixel at this zoom) would divide by zero
+    const size_t row = dwt_interleave_rows(rowid,height,MAX(vscale,1));
     // perform a weighted sum of the current pixel row with the rows 'scale' pixels above and below
     // if either of those is beyond the edge of the image, we use reflection to get a value for averaging,
     // i.e. we move as many rows in from the edge as we would have been beyond the edge
@@ -149,13 +150,13 @@ static void dwt_decompose_horiz(
     size_t padded_size,
     const size_t height,
     const size_t width,
-    const size_t lev)
+    const size_t scale)
 {
   // cap at width-1 (not width): the right-edge reflection below computes
   // 2*width-2-(col+hscale), which underflows for the last column when hscale==width.
   // this mirrors the vertical pass, which caps vscale at height-1 for the same reason.
   const int hscale =
-    MIN(1 << lev, (int)width - 1); //(int because we need a signed difference below)
+    MIN((int)scale, (int)width - 1); //(int because we need a signed difference below)
   DT_OMP_FOR()
   for(int row = 0; row < height ; row++)
   {
@@ -215,8 +216,11 @@ static void dwt_decompose_layer(
     const int lev,
     const dwt_params_t *const p)
 {
-  dwt_decompose_vert(out, in, p->height, p->width, lev);
-  dwt_decompose_horiz(out, in, temp, padded_size, p->height, p->width, lev);
+  // the step is in full-resolution pixels, so scale it to the current zoom;
+  // the OpenCL path in dwt_wavelet_decompose_cl() does the same
+  const int scale = (int)((1 << lev) * p->preview_scale);
+  dwt_decompose_vert(out, in, p->height, p->width, scale);
+  dwt_decompose_horiz(out, in, temp, padded_size, p->height, p->width, scale);
   return;
 }
 
@@ -545,8 +549,7 @@ dt_dwt_cl_global_t *dt_dwt_init_cl_global()
   dt_dwt_cl_global_t *g = malloc(sizeof(dt_dwt_cl_global_t));
 
   const int program = 20; // dwt.cl, from programs.conf
-  g->kernel_dwt_add_img_to_layer = dt_opencl_create_kernel(program, "dwt_add_img_to_layer");
-  g->kernel_dwt_subtract_layer = dt_opencl_create_kernel(program, "dwt_subtract_layer");
+  g->kernel_dwt_mix_layer = dt_opencl_create_kernel(program, "dwt_mix_layer");
   g->kernel_dwt_hat_transform_col = dt_opencl_create_kernel(program, "dwt_hat_transform_col");
   g->kernel_dwt_hat_transform_row = dt_opencl_create_kernel(program, "dwt_hat_transform_row");
   return g;
@@ -557,8 +560,7 @@ void dt_dwt_free_cl_global(dt_dwt_cl_global_t *g)
   if(!g) return;
 
   // destroy kernels
-  dt_opencl_free_kernel(g->kernel_dwt_add_img_to_layer);
-  dt_opencl_free_kernel(g->kernel_dwt_subtract_layer);
+  dt_opencl_free_kernel(g->kernel_dwt_mix_layer);
   dt_opencl_free_kernel(g->kernel_dwt_hat_transform_col);
   dt_opencl_free_kernel(g->kernel_dwt_hat_transform_row);
 
@@ -610,20 +612,19 @@ int dt_dwt_first_scale_visible_cl(dwt_params_cl_t *p)
 static cl_int dwt_subtract_layer_cl(cl_mem bl, cl_mem bh, dwt_params_cl_t *const p)
 {
   const int devid = p->devid;
-  const int kernel = p->global->kernel_dwt_subtract_layer;
+  const int kernel = p->global->kernel_dwt_mix_layer;
 
-  const float lpass_mult = (1.f / 16.f);
   return dt_opencl_enqueue_kernel_2d_args(devid, kernel, p->width, p->height,
-    CLARG(bl), CLARG(bh), CLARG(p->width), CLARG(p->height), CLARG(lpass_mult));
+    CLARG(bl), CLARG(bh), CLARG(p->width), CLARG(p->height), CLARGINT(1));
 }
 
-static cl_int dwt_add_layer_cl(cl_mem img, cl_mem layers, dwt_params_cl_t *const p, const int n_scale)
+static cl_int dwt_add_layer_cl(cl_mem img, cl_mem layers, dwt_params_cl_t *const p)
 {
   const int devid = p->devid;
-  const int kernel = p->global->kernel_dwt_add_img_to_layer;
+  const int kernel = p->global->kernel_dwt_mix_layer;
 
   return dt_opencl_enqueue_kernel_2d_args(devid, kernel, p->width, p->height,
-    CLARG(img), CLARG(layers), CLARG(p->width), CLARG(p->height));
+    CLARG(img), CLARG(layers), CLARG(p->width), CLARG(p->height), CLARGINT(0));
 }
 
 static cl_int dwt_get_image_layer_cl(cl_mem layer, dwt_params_cl_t *const p)
@@ -752,7 +753,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
       else if(p->return_layer == 0)
       {
         // add this detail scale to the final image
-        err = dwt_add_layer_cl(buffer[hpass], layers, p, lev + 1);
+        err = dwt_add_layer_cl(buffer[hpass], layers, p);
         if(err != CL_SUCCESS) goto cleanup;
       }
     }
@@ -760,7 +761,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
     else
     {
       // add this detail scale to the merged ones
-      err = dwt_add_layer_cl(buffer[hpass], merged_layers, p, lev + 1);
+      err = dwt_add_layer_cl(buffer[hpass], merged_layers, p);
       if(err != CL_SUCCESS) goto cleanup;
 
       // allow to process this merged scale
@@ -808,12 +809,12 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
       if(p->merge_from_scale > 0)
       {
         // add merged layers to final image
-        err = dwt_add_layer_cl(merged_layers, layers, p, p->scales + 1);
+        err = dwt_add_layer_cl(merged_layers, layers, p);
         if(err != CL_SUCCESS) goto cleanup;
       }
 
       // add residual image to final image
-      err = dwt_add_layer_cl(buffer[hpass], layers, p, p->scales + 1);
+      err = dwt_add_layer_cl(buffer[hpass], layers, p);
       if(err != CL_SUCCESS) goto cleanup;
 
       // allow to process reconstructed image

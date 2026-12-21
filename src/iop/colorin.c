@@ -17,6 +17,7 @@
 */
 
 #include "bauhaus/bauhaus.h"
+#include "common/math.h"
 #include "common/imagebuf.h"
 #include "common/iop_profile.h"
 #include "common/colormatrices.c"
@@ -1066,7 +1067,7 @@ static inline void _apply_blue_mapping(const float *const in, float *const out)
   out[1] = in[1];
   out[2] = in[2];
 
-  const float YY = out[0] + out[1] + out[2];
+  const float YY = sum3f(out);
   if(YY > 0.0f)
   {
     const float zz = out[2] / YY;
@@ -2384,8 +2385,8 @@ corrupted_profile:
 
   if(color_profile != DT_COLORSPACE_NONE)
     d->type = color_profile;
-  else if(img->flags & DT_IMAGE_4BAYER) // 4Bayer images have been pre-converted to rec2020
-    d->type = DT_COLORSPACE_LIN_REC2020;
+  else if(img->flags & DT_IMAGE_4BAYER) // 4Bayer images have been pre-converted to DT_COLORSPACE_LIN_REC709
+    d->type = DT_COLORSPACE_LIN_REC709;
   else if(dt_image_is_monochrome(img))
     d->type = DT_COLORSPACE_LIN_REC709;
   else if(img->colorspace == DT_IMAGE_COLORSPACE_SRGB)

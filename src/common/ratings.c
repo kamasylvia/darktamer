@@ -19,6 +19,7 @@
 #include "common/darktable.h"
 #include "common/debug.h"
 #include "common/image_cache.h"
+#include "common/pixcake_sync.h"
 #include "common/ratings.h"
 #include "common/undo.h"
 #include "common/grouping.h"
@@ -72,9 +73,12 @@ static void _ratings_apply_to_image(const dt_imgid_t imgid,
       image->flags = (image->flags & ~(DT_IMAGE_REJECTED | DT_VIEW_RATINGS_MASK))
         | (DT_VIEW_RATINGS_MASK & rating);
     }
+    const gboolean pixcake_rejected = (image->flags & DT_IMAGE_REJECTED) != 0;
+    const int pixcake_stars = image->flags & DT_VIEW_RATINGS_MASK;
     // synch through:
     dt_image_cache_write_release_info(image, DT_IMAGE_CACHE_SAFE,
                                       "_ratings_apply_to_image");
+    dt_pixcake_sync_rating(imgid, pixcake_stars, pixcake_rejected);
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
   }
 }

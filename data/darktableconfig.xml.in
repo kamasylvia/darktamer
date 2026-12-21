@@ -4783,4 +4783,11 @@
     <shortdescription>MCP server refuses edits</shortdescription>
     <longdescription>when set, the in-GUI MCP server refuses every tool that would change the library, like darktable-mcp --read-only does; applies immediately</longdescription>
   </dtconfig>
+  <dtconfig prefs="misc" section="interface">
+    <name>misc/pixcake_sync_ratings</name>
+    <type>bool</type>
+    <default>false</default>
+    <shortdescription>sync ratings to pixcake projects</shortdescription>
+    <longdescription>mirror rating changes into matching pixcake projects (star level keyed by the image filepath); pixcake does not read xmp sidecars of camera raw files. applies immediately; a no-op without pixcake or on non-macos systems</longdescription>
+  </dtconfig>
 </dtconfiglist>

@@ -30,6 +30,7 @@
 #include "common/file_location.h"
 #include "common/l10n.h"
 #include "common/image.h"
+#include "common/pixcake_sync.h"
 #include "common/gimp.h"
 #include "gui/guides.h"
 #include "gui/presenter.h"
@@ -2413,6 +2414,7 @@ void dt_gui_gtk_run(dt_gui_gtk_t *gui)
   if(dt_control_running())
   {
     g_atomic_int_set(&darktable.gui_running, 1);
+    dt_pixcake_sync_start();
     gui->main_loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(gui->main_loop);
     g_main_loop_unref(gui->main_loop);

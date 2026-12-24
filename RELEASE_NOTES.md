@@ -109,6 +109,8 @@ changes (where available).
 
 ## Bug Fixes
 
+
+- Fixed missing `darktable-mcp` executable in the macOS bundle.
 - Fixed the borders (framing) module drawing the blurred backdrop over
   the right and bottom edge of the picture once the viewport was zoomed
   past the fit scale, and its OpenCL drop shadow falling off in a single

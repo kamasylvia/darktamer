@@ -37,6 +37,44 @@
 				<string>public.directory</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Darktamer session</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>photodb</string>
+				<string>darktamerdb</string>
+			</array>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.darktamer.session</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.darktamer.session</string>
+			<key>UTTypeDescription</key>
+			<string>Darktamer session database</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>photodb</string>
+				<string>darktamerdb</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

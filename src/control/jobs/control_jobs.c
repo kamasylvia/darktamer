@@ -3304,7 +3304,8 @@ static void *_control_import_alloc()
 static dt_job_t *_control_import_job_create(GList *imgs,
                                             const char *datetime_override,
                                             const gboolean inplace,
-                                            gboolean *wait)
+                                            gboolean *wait,
+                                            const char *filmroll_dir)
 {
   dt_job_t *job = dt_control_job_create(&_control_import_job_run, "import");
   if(!job) return NULL;
@@ -3330,6 +3331,10 @@ static dt_job_t *_control_import_job_create(GList *imgs,
     dt_import_session_set_name(data->session, jobcode);
     if(datetime_override && datetime_override[0])
       dt_import_session_set_time(data->session, datetime_override);
+    // a copy import routed into a session copies to a film roll decided
+    // before the restart, not to whatever the patterns expand to now
+    if(filmroll_dir)
+      dt_import_session_set_path_pattern(data->session, filmroll_dir);
     g_free(jobcode);
   }
 
@@ -3343,10 +3348,19 @@ void dt_control_import(GList *imgs,
   gboolean wait = !imgs->next && inplace;
   dt_control_add_job(DT_JOB_QUEUE_USER_FG,
                      _control_import_job_create(imgs, datetime_override,
-                                                inplace, wait ? &wait : NULL));
+                                                inplace, wait ? &wait : NULL, NULL));
   // if import in place single image => synchronous import
   while(wait)
     g_usleep(100);
+}
+
+void dt_control_import_to(GList *imgs,
+                          const char *datetime_override,
+                          const char *filmroll_dir)
+{
+  dt_control_add_job(DT_JOB_QUEUE_USER_FG,
+                     _control_import_job_create(imgs, datetime_override, FALSE, NULL,
+                                                filmroll_dir));
 }
 
 // clang-format off

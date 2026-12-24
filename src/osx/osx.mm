@@ -45,6 +45,8 @@
 #include <p11-kit/p11-kit.h>
 #endif
 #include "osx.h"
+#include "common/session.h"
+#include "control/control.h"
 #include "libintl.h"
 
 extern "C" int apple_main(int argc, char *argv[]);
@@ -349,11 +351,40 @@ gboolean dt_osx_clipboard_set_files(GList *files)
     std::vector<std::string> openedFiles;
 }
 
-- (BOOL)application:(NSApplication *)theApplication openFile:(NSString *)filename 
+- (BOOL)application:(NSApplication *)theApplication openFile:(NSString *)filename
 {
-    openedFiles.push_back(std::string((const char*)[filename UTF8String]));
+    NSString *path = [filename stringByStandardizingPath];
+    if(dt_session_is_db_path([path UTF8String])
+       && g_atomic_int_get(&darktable.gui_running))
+    {
+        // a session file double-clicked while darktamer is already running:
+        // switch the open library to its folder from the gtk main loop
+        gchar *root = dt_session_root_for_db([path UTF8String]);
+        if(root)
+        {
+            dt_session_set_last(root);
+            dt_session_request_switch(root);
+            g_free(root);
+        }
+        return YES;
+    }
+    openedFiles.push_back(std::string((const char*)[path UTF8String]));
     return YES;
 }
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls
+{
+    for(NSURL *url in urls)
+        if([url isFileURL])
+            [self application:application openFile:[url path]];
+}
+
+- (void)application:(NSApplication *)application openFiles:(NSArray<NSString *> *)filenames
+{
+    for(NSString *file in filenames)
+        [self application:application openFile:file];
+}
+
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification 
 {

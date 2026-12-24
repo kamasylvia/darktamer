@@ -30,6 +30,7 @@
 #include "gui/accelerators.h"
 #include "gui/preferences.h"
 #include "gui/workspace.h"
+#include "common/session.h"
 #include "libs/lib.h"
 #include "libs/lib_api.h"
 
@@ -392,14 +393,56 @@ static gboolean _workspace_restart_idle(gpointer data)
   return G_SOURCE_REMOVE;
 }
 
+static gboolean _sessions_available(void)
+{
+  if(dt_session_is_active()) return TRUE;
+  GList *sessions = dt_session_list();
+  const gboolean any = sessions != NULL;
+  g_list_free_full(sessions, g_free);
+  return any;
+}
+
+static void _session_row_clicked(GtkWidget *button, gpointer user_data)
+{
+  const gchar *root = (const gchar *)user_data;
+  GtkWidget *pop = gtk_widget_get_ancestor(button, GTK_TYPE_POPOVER);
+  if(pop) gtk_widget_hide(pop);
+  if(!dt_session_set_last(root)) return;
+  dt_session_request_switch(root);
+}
+
+static void _session_open_clicked(GtkWidget *button, gpointer user_data)
+{
+  GtkWidget *pop = gtk_widget_get_ancestor(button, GTK_TYPE_POPOVER);
+  if(pop) gtk_widget_hide(pop);
+  GtkWidget *chooser = gtk_file_chooser_dialog_new(
+    _("open or create a session folder"),
+    GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
+    GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+    _("_cancel"), GTK_RESPONSE_CANCEL,
+    _("_open"), GTK_RESPONSE_ACCEPT, NULL);
+  gchar *root = NULL;
+  if(gtk_dialog_run(GTK_DIALOG(chooser)) == GTK_RESPONSE_ACCEPT)
+    root = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+  gtk_widget_destroy(chooser);
+  if(root)
+  {
+    dt_session_ensure_layout(root);
+    if(dt_session_set_last(root))
+      dt_session_request_switch(root);
+    g_free(root);
+  }
+}
+
 static void _workspace_switch(const char *key)
 {
   const char *label = (!key || !strcmp(key, "default")) ? "" : key;
 
   const char *current = dt_conf_get_string_const("workspace/label");
   if(!current) current = "";
-  if(!strcmp(label, current)) return;
+  if(!strcmp(label, current) && !dt_session_is_active()) return;
 
+  dt_session_clear_last();
   dt_workspace_apply(label);
   char datadir[PATH_MAX] = { 0 };
   dt_loc_get_user_config_dir(datadir, sizeof(datadir));
@@ -531,6 +574,7 @@ static void _workspace_menu_show(GtkWidget *anchor)
   char datadir[PATH_MAX] = { 0 };
   dt_loc_get_user_config_dir(datadir, sizeof(datadir));
   GList *labels = dt_workspace_list(datadir);
+  GList *sessions = dt_session_list();
 
   const char *current = dt_conf_get_string_const("workspace/label");
   if(!current) current = "";
@@ -541,6 +585,32 @@ static void _workspace_menu_show(GtkWidget *anchor)
   g_object_set(G_OBJECT(pop), "transitions-enabled", FALSE, NULL);
 
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+
+  if(sessions)
+  {
+    GtkWidget *stitle = gtk_label_new(_("sessions"));
+    dt_gui_add_class(stitle, "dt_section_label");
+    gtk_box_pack_start(GTK_BOX(vbox), stitle, TRUE, TRUE, 0);
+    const gchar *active = dt_session_active_root();
+    for(GList *l = sessions; l; l = g_list_next(l))
+    {
+      const gchar *root = (const gchar *)l->data;
+      gchar *base = g_path_get_basename(root);
+      gchar *label = (!g_strcmp0(root, active))
+        ? g_strdup_printf("* %s", base) : g_strdup(base);
+      GtkWidget *row = gtk_button_new_with_label(label);
+      gtk_widget_set_tooltip_text(row, root);
+      g_signal_connect_data(row, "clicked", G_CALLBACK(_session_row_clicked),
+                            g_strdup(root), (GClosureNotify)g_free, 0);
+      gtk_box_pack_start(GTK_BOX(vbox), row, TRUE, TRUE, 0);
+      g_free(label);
+      g_free(base);
+    }
+    GtkWidget *open = gtk_button_new_with_label(_("open session folder"));
+    g_signal_connect(open, "clicked", G_CALLBACK(_session_open_clicked), NULL);
+    gtk_box_pack_start(GTK_BOX(vbox), open, TRUE, TRUE, 0);
+  }
+  g_list_free_full(sessions, g_free);
 
   GtkWidget *title = gtk_label_new(_("workspaces"));
   dt_gui_add_class(title, "dt_section_label");
@@ -594,7 +664,8 @@ static void _workspace_button_update_visibility(dt_lib_module_t *self)
 {
   dt_lib_tool_preferences_t *d = self->data;
   gtk_widget_set_visible(d->workspace_button,
-                         dt_conf_get_bool("database/multiple_workspace"));
+                         dt_conf_get_bool("database/multiple_workspace")
+                         || _sessions_available());
 }
 
 static void _workspace_preference_changed(gpointer instance, dt_lib_module_t *self)
@@ -606,7 +677,8 @@ static void _workspace_preference_changed(gpointer instance, dt_lib_module_t *se
 static void _lib_workspace_button_clicked(GtkWidget *widget, gpointer user_data)
 {
   (void)user_data;
-  if(!dt_conf_get_bool("database/multiple_workspace")) return;
+  if(!dt_conf_get_bool("database/multiple_workspace") && !_sessions_available())
+    return;
   _workspace_menu_show(widget);
 }
 

@@ -68,6 +68,8 @@ void dt_control_export(GList *imgid_list,
                        const gchar *metadata_export);
 void dt_control_merge_hdr(void);
 void dt_control_import(GList *imgs, const char *datetime_override, const gboolean inplace);
+// copy import into the given film roll folder instead of the pattern-expanded one
+void dt_control_import_to(GList *imgs, const char *datetime_override, const char *filmroll_dir);
 void dt_control_refresh_exif(void);
 
 G_END_DECLS

@@ -59,6 +59,7 @@
 #include "common/opencl.h"
 #include "common/points.h"
 #include "common/resource_limits.h"
+#include "common/session.h"
 #include "common/undo.h"
 #include "common/gimp.h"
 #include "common/pfm.h"
@@ -386,6 +387,12 @@ static int usage(const char *argv0)
          "\n"
          "    A compressed copy is also written to FILE.gz (this data compresses by\n"
          "    roughly 12x). Read FILE, send FILE.gz -- they hold the same thing.\n"
+         "\n"
+         "--session DIR\n"
+         "    Open DIR as a Capture One style session: the library database is stored\n"
+         "    inside DIR (<name>.photodb) next to the default Capture, Selects,\n"
+         "    Output and Trash folders, so renaming the session folder keeps the\n"
+         "    database and rebases its image paths on open.\n"
          "\n"
          "--library FILE\n"
          "    Specifies an alternate location for darktable's image information database,\n"
@@ -1250,6 +1257,7 @@ int dt_init(int argc,
   char *tmpdir_from_command = NULL;
   char *configdir_from_command = NULL;
   char *cachedir_from_command = NULL;
+  char *session_from_command = NULL;
   gboolean print_paths = FALSE;
   gboolean print_paths_as_flags = FALSE;
   gboolean mcp_from_command = FALSE;
@@ -1330,7 +1338,24 @@ int dt_init(int argc,
       return usage(argv[0]);
     }
 #endif
-    if(argv[k][0] == '-')
+    if(argv[k][0] != '-' && dt_session_is_db_path(argv[k]))
+    {
+      // a session database passed on the command line (double-click on
+      // macOS lands here): open the folder holding it as the session
+      if(!session_from_command && !dbfilename_from_command)
+        session_from_command = dt_session_root_for_db(argv[k]);
+      argv[k] = NULL;
+      // a later restart must follow session-last, not reopen this file
+      for(int r = 1; darktable.restart_argv && darktable.restart_argv[r]; r++)
+      {
+        if(!dt_session_is_db_path(darktable.restart_argv[r])) continue;
+        g_free(darktable.restart_argv[r]);
+        for(int j = r; darktable.restart_argv[j]; j++)
+          darktable.restart_argv[j] = darktable.restart_argv[j + 1];
+        r--;
+      }
+    }
+    else if(argv[k][0] == '-')
     {
       if(!strcmp(argv[k], "--help") || !strcmp(argv[k], "-h"))
       {
@@ -1373,6 +1398,12 @@ int dt_init(int argc,
       else if(!strcmp(argv[k], "--library") && argc > k + 1)
       {
         dbfilename_from_command = argv[++k];
+        argv[k-1] = NULL;
+        argv[k] = NULL;
+      }
+      else if(!strcmp(argv[k], "--session") && argc > k + 1)
+      {
+        session_from_command = argv[++k];
         argv[k-1] = NULL;
         argv[k] = NULL;
       }
@@ -2219,9 +2250,15 @@ int dt_init(int argc,
   // initialize datetime data
   dt_datetime_init();
 
+  gchar *session_db_path = NULL;
+  if(!dbfilename_from_command)
+    dt_session_resolve_startup(datadir, session_from_command, &session_db_path);
+
   // initialize the database
   dt_splash_screen_set_progress(_("opening image library"));
-  darktable.db = dt_database_init(dbfilename_from_command, load_data, init_gui);
+  darktable.db = dt_database_init(dbfilename_from_command ? dbfilename_from_command
+                                                           : session_db_path,
+                                  load_data, init_gui);
   if(darktable.db == NULL)
   {
     dt_print(DT_DEBUG_ALWAYS, "ERROR : cannot open database");
@@ -2266,6 +2303,9 @@ int dt_init(int argc,
     return 1;
   }
   g_free(dblabel);
+
+  dt_session_after_open(darktable.db);
+  g_free(session_db_path);
 
   dt_splash_screen_set_progress(_("preparing database"));
   dt_upgrade_maker_model(darktable.db);

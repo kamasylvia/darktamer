@@ -228,7 +228,7 @@ gtk-icon-theme-name = Adwaita
 " >"$dtResourcesDir"/etc/gtk-3.0/settings.ini
 
 # Add darktable executables
-cp "$buildDir"/bin/darktable{,-chart,-cli,-cltest,-generate-cache,-rs-identify} "$dtExecDir"/
+cp "$buildDir"/bin/darktable{,-chart,-cli,-cltest,-generate-cache,-rs-identify,-mcp} "$dtExecDir"/
 
 # Add darktable tools if existent
 if [[ -d "$buildDir"/libexec/darktable/tools ]]; then
@@ -237,6 +237,11 @@ fi
 
 # Add darktable directories
 cp -R "$buildDir"/{lib,share} "$dtResourcesDir"/
+
+# onnxruntime is loaded by the main executable from Resources/lib, not
+# Resources/lib/darktable where the install tree places it
+cp "$buildDir"/lib/darktable/libonnxruntime.1.24.4.dylib "$dtResourcesDir"/lib/
+ln -s libonnxruntime.1.24.4.dylib "$dtResourcesDir"/lib/libonnxruntime.dylib
 
 # Install homebrew dependencies of darktable executables
 for dtExecutable in $dtExecutables; do

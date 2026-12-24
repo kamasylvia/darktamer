@@ -24,6 +24,7 @@
 #include "common/metadata.h"
 #include "common/utility.h"
 #include "common/map_locations.h"
+#include "common/session.h"
 #include "common/datetime.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -1373,6 +1374,13 @@ static gchar *get_query_string(const dt_collection_properties_t property, const 
         query = g_strdup_printf
           ("(film_id IN (SELECT id FROM main.film_rolls WHERE folder LIKE '%s%%'))",
            escaped_text);
+        // clang-format on
+      else if(dt_session_is_active() && !strcmp(text, dt_session_active_root()))
+        // the open session selected as a whole: all film rolls in its folder
+        // clang-format off
+        query = g_strdup_printf
+          ("(film_id IN (SELECT id FROM main.film_rolls WHERE folder = '%s' OR folder LIKE '%s/%%'))",
+           escaped_text, escaped_text);
         // clang-format on
       else
         // clang-format off

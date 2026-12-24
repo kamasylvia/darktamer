@@ -16,6 +16,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "common/session.h"
 #include "common/mipmap_cache.h"
 #include "common/darktable.h"
 #include "common/debug.h"
@@ -361,6 +362,17 @@ static int _mipmap_cache_get_filename(gchar *mipmapfilename,
 
   abspath = g_realpath(dbfilename);
   if(!abspath) abspath = g_strdup(dbfilename);
+
+  /* a session keeps its thumbnails in its project folder, next to its
+   * database, so the project carries them along when it moves */
+  if(dt_session_is_db_path(abspath))
+  {
+    gchar *dir = dt_session_db_cache_dir(abspath);
+    g_strlcpy(mipmapfilename, dir, size);
+    g_free(dir);
+    r = 0;
+    goto exit;
+  }
 
   GChecksum *chk = g_checksum_new(G_CHECKSUM_SHA1);
   g_checksum_update(chk, (guchar *)abspath, strlen(abspath));

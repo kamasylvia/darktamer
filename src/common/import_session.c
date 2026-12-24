@@ -18,12 +18,18 @@
 
 #include <stdio.h>
 
+#include "common/exif.h"
+#include "common/darktable.h"
+#include "common/datetime.h"
 #include "common/film.h"
 #include "common/image.h"
 #include "common/import_session.h"
+#include "common/session.h"
 #include "common/variables.h"
 #include "control/conf.h"
 #include "control/control.h"
+
+#include <sys/stat.h>
 
 /* TODO: Investigate if we can make one import session instance thread safe
          eg. having several background jobs working with same instance.
@@ -38,6 +44,7 @@ typedef struct dt_import_session_t
 
   gchar *current_path;
   gchar *current_filename;
+  gchar *path_pattern;
 
 } dt_import_session_t;
 
@@ -111,8 +118,27 @@ static void _import_session_migrate_old_config()
 }
 
 
-static gchar *_import_session_path_pattern()
+static gchar *_import_session_path_pattern(const dt_import_session_t *self)
 {
+  if(self->path_pattern) return g_strdup(self->path_pattern);
+
+  /* a session keeps its imports: below the sessions root chosen in the
+   * preferences, else in the session's own Capture/RAW folder */
+  if(dt_session_is_active())
+  {
+    gchar *root = dt_session_root_directory();
+    if(root)
+    {
+      const char *sub = dt_conf_get_string_const("session/sub_directory_pattern");
+      gchar *res = (sub && *sub) ? g_build_path(G_DIR_SEPARATOR_S, root, sub, (char *)NULL)
+                                 : g_strdup(root);
+      g_free(root);
+      return res;
+    }
+    return g_build_path(G_DIR_SEPARATOR_S, dt_session_active_root(), "Capture", "RAW",
+                        (char *)NULL);
+  }
+
   gchar *res = NULL;
   const char *base = dt_conf_get_string_const("session/base_directory_pattern");
   const char *sub = dt_conf_get_string_const("session/sub_directory_pattern");
@@ -166,7 +192,54 @@ void dt_import_session_destroy(dt_import_session_t *self)
 
   dt_variables_params_destroy(self->vp);
 
+  g_free(self->path_pattern);
   g_free(self);
+}
+
+void dt_import_session_set_path_pattern(dt_import_session_t *self, const char *pattern)
+{
+  g_free(self->path_pattern);
+  self->path_pattern = g_strdup(pattern);
+}
+
+gchar *dt_import_session_probe_path(const char *image, const char *datetime_override)
+{
+  dt_import_session_t *is = g_malloc0(sizeof(dt_import_session_t));
+  dt_variables_params_init(&is->vp);
+
+  char *jobcode = dt_conf_get_string("ui_last/import_jobcode");
+  dt_import_session_set_name(is, jobcode);
+  g_free(jobcode);
+  if(datetime_override && datetime_override[0])
+    dt_variables_set_time(is->vp, datetime_override);
+
+  dt_image_basic_exif_t basic_exif = {0};
+  gchar *data = NULL;
+  gsize size = 0;
+  if(g_file_get_contents(image, &data, &size, NULL))
+  {
+    dt_exif_get_basic_data((uint8_t *)data, size, &basic_exif);
+    g_free(data);
+  }
+  if(!basic_exif.datetime[0])
+  {
+    struct stat statbuf;
+    // if no exif datetime try file datetime
+    if(!stat(image, &statbuf))
+      dt_datetime_unix_to_exif(basic_exif.datetime, sizeof(basic_exif.datetime),
+                               &statbuf.st_mtime);
+  }
+  dt_variables_set_exif_basic_info(is->vp, &basic_exif);
+
+  gchar *pattern = _import_session_path_pattern(is);
+  gchar *path = pattern ? dt_variables_expand_path(is->vp, pattern, FALSE) : NULL;
+  g_free(pattern);
+
+  g_free((void *)is->vp->jobcode);
+  dt_variables_params_destroy(is->vp);
+  g_free(is->path_pattern);
+  g_free(is);
+  return path;
 }
 
 void dt_import_session_ref(dt_import_session_t *self)
@@ -323,7 +396,7 @@ static const char *_import_session_path(dt_import_session_t *self, const gboolea
     return NULL;
   }
 
-  gchar *pattern = _import_session_path_pattern();
+  gchar *pattern = _import_session_path_pattern(self);
   if(pattern == NULL)
   {
     dt_print(DT_DEBUG_ALWAYS, "[import_session] Failed to get session path pattern.");

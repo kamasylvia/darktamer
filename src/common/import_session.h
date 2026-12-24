@@ -34,6 +34,14 @@ void dt_import_session_import(struct dt_import_session_t *self);
 /** \brief set the job code of the specific import session */
 void dt_import_session_set_name(struct dt_import_session_t *self, const char *name);
 
+/** \brief copy into this film roll folder (or pattern) instead of the one
+    the configured patterns expand to */
+void dt_import_session_set_path_pattern(struct dt_import_session_t *self, const char *pattern);
+
+/** \brief the film roll folder a copy import would put image into, from the
+    configured patterns and the image's exif. NULL when it cannot be expanded */
+gchar *dt_import_session_probe_path(const char *image, const char *datetime_override);
+
 /** \brief override the time for specific import session
     \remark This will override NOW timestamp with a specified one used when expanding ${YEAR} and alike.
 */

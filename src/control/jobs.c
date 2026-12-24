@@ -54,6 +54,9 @@ typedef struct _dt_job_t
   char description[DT_CONTROL_DESCRIPTION_LEN];
   dt_view_type_flags_t view_creator;
   gboolean is_synchronous;
+  // a job that lives as long as the application (sidecar sync, printer
+  // discovery): it must not keep a library switch from running
+  gboolean permanent;
 } _dt_job_t;
 
 /** check if two jobs are to be considered equal. a simple memcmp won't work since the mutexes probably won't
@@ -661,6 +664,25 @@ int dt_control_jobs_pending()
   if(darktable.backthumbs.state == DT_JOB_STATE_RUNNING)
     pending--;
   return pending;
+}
+
+void dt_control_job_set_permanent(dt_job_t *job)
+{
+  if(job) ((_dt_job_t *)job)->permanent = TRUE;
+}
+
+gboolean dt_control_jobs_busy(void)
+{
+  dt_control_t *control = darktable.control;
+  if(!control) return FALSE;
+  gboolean busy = FALSE;
+  dt_pthread_mutex_lock(&control->queue_mutex);
+  for(int q = 0; q < DT_JOB_QUEUE_MAX && !busy; q++)
+    if(control->queues[q]) busy = TRUE;
+  for(int k = 0; k < control->num_threads && !busy; k++)
+    if(control->job[k] && !control->job[k]->permanent) busy = TRUE;
+  dt_pthread_mutex_unlock(&control->queue_mutex);
+  return busy;
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

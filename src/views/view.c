@@ -58,9 +58,10 @@ static int dt_view_load_module(void *v,
                                const char *module_name);
 static void dt_view_unload_module(dt_view_t *view);
 
-void dt_view_manager_init(dt_view_manager_t *vm)
+void dt_view_manager_init_statements(dt_view_manager_t *vm)
 {
-  /* prepare statements */
+  /* prepared statements are tied to one database connection: (re)prepare
+   * them whenever the open library changed */
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "SELECT imgid FROM main.selected_images "
                               "WHERE imgid = ?1", -1, &vm->statements.is_selected, NULL);
@@ -74,6 +75,23 @@ void dt_view_manager_init(dt_view_manager_t *vm)
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "SELECT num FROM main.history WHERE imgid = ?1", -1,
                               &vm->statements.have_history, NULL);
+}
+
+void dt_view_manager_clear_statements(dt_view_manager_t *vm)
+{
+  sqlite3_finalize(vm->statements.is_selected);
+  sqlite3_finalize(vm->statements.delete_from_selected);
+  sqlite3_finalize(vm->statements.make_selected);
+  sqlite3_finalize(vm->statements.have_history);
+  vm->statements.is_selected = NULL;
+  vm->statements.delete_from_selected = NULL;
+  vm->statements.make_selected = NULL;
+  vm->statements.have_history = NULL;
+}
+
+void dt_view_manager_init(dt_view_manager_t *vm)
+{
+  dt_view_manager_init_statements(vm);
 
   vm->module_toolbox = dt_gui_hbox();
   vm->view_toolbox = dt_gui_hbox();

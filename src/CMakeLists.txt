@@ -92,6 +92,7 @@ FILE(GLOB SOURCE_FILES
   "common/ras2vect.c"
   "common/pixcake_sync.c"
   "common/ratings.c"
+  "common/session.c"
   "common/resource_limits.c"
   "common/selection.c"
   "common/spektra_core.c"

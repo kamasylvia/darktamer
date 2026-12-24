@@ -55,6 +55,8 @@ dt_image_t *dt_image_cache_get(const dt_imgid_t imgid, const char mode);
 // same as read_get, but doesn't block and returns NULL if the image
 // is currently unavailable.
 dt_image_t *dt_image_cache_testget(const dt_imgid_t imgid, const char mode);
+/* read without waiting for a writer; NULL while the image is being written */
+dt_image_t *dt_image_cache_tryget(const dt_imgid_t imgid);
 
 // drops the read lock on an image struct
 void dt_image_cache_read_release(const dt_image_t *img);

@@ -415,6 +415,9 @@ typedef struct dt_view_manager_t
 } dt_view_manager_t;
 
 void dt_view_manager_init(dt_view_manager_t *vm);
+/* reusable statements are bound to the open library connection */
+void dt_view_manager_init_statements(dt_view_manager_t *vm);
+void dt_view_manager_clear_statements(dt_view_manager_t *vm);
 void dt_view_manager_cleanup(dt_view_manager_t *vm);
 
 /** return translated name. */

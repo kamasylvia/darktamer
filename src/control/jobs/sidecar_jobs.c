@@ -189,6 +189,8 @@ void dt_control_sidecar_synch_start()
   {
     return;
   }
+  // lives as long as the application, so a library switch need not wait for it
+  dt_control_job_set_permanent(job);
   dt_control_add_job(DT_JOB_QUEUE_SYSTEM_FG, job);
   background_running = TRUE;
 }

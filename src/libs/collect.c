@@ -28,9 +28,11 @@
 #include "common/film.h"
 #include "common/map_locations.h"
 #include "common/metadata.h"
+#include "common/session.h"
 #include "common/utility.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "control/jobs/control_jobs.h"
 #include "dtgtk/button.h"
 #include "dtgtk/thumbtable.h"
 #include "gui/accelerators.h"
@@ -45,11 +47,17 @@
 #include <glib-2.0/glib.h>
 
 #ifndef _WIN32
+#include <dirent.h>
 #include <gio/gunixmounts.h>
 #endif
 
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
+#endif
+
+#ifdef __APPLE__
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
 #endif
 
 DT_MODULE(3)
@@ -111,6 +119,35 @@ typedef struct dt_lib_collect_t
   GtkWidget *back, *forward;
 
   GSimpleActionGroup *action_group;
+
+  /* session mode: the file manager is watched so that the folders tree
+   * follows it. watched directory path -> GFileMonitor, plus the pending
+   * debounced resync and the directory the tree is rooted at */
+  GHashTable *monitors;
+  guint fs_resync_id;
+  gchar *fs_tree_root;
+#ifdef __APPLE__
+  /* one stream for the whole tree stands in for the per-folder monitors */
+  FSEventStreamRef fs_stream;
+  gchar *fs_stream_root;
+#endif
+  /* the scan of the sessions tree runs on a worker thread; scan_result is
+   * what the tree is rebuilt from once scan_key (root and collection rule)
+   * matches again */
+  GList *scan_result;
+  gchar *scan_key;
+  /* key of the scan a worker is busy with, so a redraw does not start it
+   * over, and whether the folders changed meanwhile: that scan finishes
+   * first, then one more is done */
+  gchar *scan_pending_key;
+  gboolean scan_dirty;
+  gint scan_generation;
+  gint scan_running;
+  gboolean scan_abort;
+  guint scan_idle_id;
+  GMutex scan_mutex;
+  GCond scan_cond;
+  dt_lib_module_t *module;
 } dt_lib_collect_t;
 
 typedef struct dt_lib_collect_params_rule_t
@@ -176,6 +213,11 @@ static void row_activated_with_event(GtkTreeView *view,
                                      dt_lib_collect_t *d);
 
 static int _is_time_property(const int property);
+
+static gchar *_folder_plain_path(const char *text);
+
+static void _view_popup_menu_onRenameSession(GSimpleAction *action, GVariant *parameter,
+                                             gpointer user_data);
 
 static void _populate_collect_combo(GtkWidget *w);
 
@@ -642,7 +684,8 @@ static void _view_popup_menu(GtkWidget *treeview,
     GActionEntry action_entries[] =
     {
       { "update", _view_popup_menu_onSearchFilmroll, NULL, NULL },
-      { "remove", _view_popup_menu_onRemove,         NULL, NULL }
+      { "remove", _view_popup_menu_onRemove,         NULL, NULL },
+      { "rename", _view_popup_menu_onRenameSession,  NULL, NULL }
     };
 
     action_group = G_ACTION_GROUP(g_simple_action_group_new());
@@ -656,9 +699,41 @@ static void _view_popup_menu(GtkWidget *treeview,
     g_object_unref(action_group);
   }
 
+  // a session root row renames the project; the film roll actions only
+  // make sense for rows of the open session, whose images are in the database
+  gchar *session_root = NULL;
+  gboolean other_session = FALSE;
+  if(dt_session_is_active())
+  {
+    GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(treeview));
+    GtkTreeIter iter;
+    if(gtk_tree_selection_get_selected(gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview)),
+                                       &model, &iter))
+    {
+      gchar *text = NULL;
+      gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &text, -1);
+      gchar *plain = _folder_plain_path(text);
+      g_free(text);
+      session_root = dt_session_root_for_folder(plain, NULL);
+      if(session_root && g_strcmp0(session_root, plain))
+        g_clear_pointer(&session_root, g_free);
+      const size_t n = strlen(dt_session_active_root());
+      const gboolean inside = !strncmp(plain, dt_session_active_root(), n)
+                              && (!plain[n] || plain[n] == G_DIR_SEPARATOR);
+      other_session = session_root != NULL || !inside;
+      g_free(plain);
+    }
+  }
+
   GMenu *menu = g_menu_new();
-  g_menu_append(menu, _("update path to files..."), "collections.update");
-  g_menu_append(menu, _("remove..."), "collections.remove");
+  if(session_root)
+    g_menu_append(menu, _("rename session..."), "collections.rename");
+  if(!other_session)
+  {
+    g_menu_append(menu, _("update path to files..."), "collections.update");
+    g_menu_append(menu, _("remove..."), "collections.remove");
+  }
+  g_free(session_root);
 
   // popup the menu
   GtkWidget *popover_menu = dt_gui_popover_menu_from_model(GTK_WIDGET(treeview), menu);
@@ -1548,6 +1623,670 @@ static void _update_parent_count(GtkTreeModel *model,
   } while (gtk_tree_model_iter_parent(model, &parent, &child));
 }
 
+// ---------------------------------------------------------------------------
+// capture one style sessions: the folders tree is read from the file system
+// below the sessions root and follows the file manager, and the film roll
+// list shows the recently opened sessions instead of the film rolls
+// ---------------------------------------------------------------------------
+
+static gboolean _session_fs_resync(gpointer data)
+{
+  dt_lib_module_t *self = data;
+  dt_lib_collect_t *d = self->data;
+  d->fs_resync_id = 0;
+  dt_film_set_folder_status();
+  if(dt_session_sync_filmrolls(d->fs_tree_root))
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_FILMROLLS_CHANGED);
+  // the folders may have moved: a fresh scan, not the last result. a scan
+  // still running is left to finish: a cold one takes long enough that
+  // restarting it on every event would keep it from ever completing
+  if(d->scan_result) g_list_free_full(d->scan_result, free_tuple);
+  d->scan_result = NULL;
+  if(d->scan_pending_key) d->scan_dirty = TRUE;
+  d->view_rule = -1;
+  _lib_collect_gui_update(self);
+  return G_SOURCE_REMOVE;
+}
+
+static void _session_schedule_resync(dt_lib_module_t *self)
+{
+  dt_lib_collect_t *d = self->data;
+  // a file manager operation raises a burst of events: answer it once
+  if(d->fs_resync_id) return;
+  d->fs_resync_id = g_timeout_add(300, _session_fs_resync, self);
+}
+
+#ifndef __APPLE__
+static void _session_monitor_cb(GFileMonitor *monitor, GFile *file, GFile *other_file,
+                                GFileMonitorEvent event_type, gpointer user_data)
+{
+  (void)monitor; (void)file; (void)other_file;
+  switch(event_type)
+  {
+    // content writes (an import copying files) do not move folders
+    case G_FILE_MONITOR_EVENT_CHANGED:
+    case G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED:
+    case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
+    case G_FILE_MONITOR_EVENT_PRE_UNMOUNT:
+      break;
+    default:
+      _session_schedule_resync(user_data);
+      break;
+  }
+}
+#endif
+
+static void _session_monitor_cancel(gpointer key, gpointer value, gpointer data)
+{
+  (void)key; (void)data;
+  g_file_monitor_cancel(G_FILE_MONITOR(value));
+}
+
+#ifdef __APPLE__
+static void _session_fs_callback(ConstFSEventStreamRef stream, void *info, size_t count,
+                                 void *paths, const FSEventStreamEventFlags flags[],
+                                 const FSEventStreamEventId ids[])
+{
+  (void)stream; (void)ids;
+  char **event_paths = paths;
+  // the tree leaves out dotted folders, and the thumbnail cache writes into
+  // one of them, so a change there says nothing about the tree. dropped or
+  // coalesced events no longer name the folder: rescan on those
+  const FSEventStreamEventFlags vague = kFSEventStreamEventFlagMustScanSubDirs
+    | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
+    | kFSEventStreamEventFlagRootChanged;
+  for(size_t i = 0; event_paths && i < count; i++)
+  {
+    if(flags[i] & kFSEventStreamEventFlagHistoryDone) continue;
+    if((flags[i] & vague) || !strstr(event_paths[i], "/."))
+    {
+      _session_schedule_resync(info);
+      break;
+    }
+  }
+}
+
+/* one stream covers the tree below the root. a monitor per folder makes the
+ * kqueue backend list and open every entry of every folder on the gui thread,
+ * minutes on a tree of thousands of images */
+static void _session_watch_root(dt_lib_module_t *self)
+{
+  dt_lib_collect_t *d = self->data;
+  if(d->fs_stream && !g_strcmp0(d->fs_stream_root, d->fs_tree_root)) return;
+  if(d->fs_stream)
+  {
+    FSEventStreamStop(d->fs_stream);
+    FSEventStreamInvalidate(d->fs_stream);
+    FSEventStreamRelease(d->fs_stream);
+    d->fs_stream = NULL;
+  }
+  g_free(d->fs_stream_root);
+  d->fs_stream_root = g_strdup(d->fs_tree_root);
+
+  CFStringRef path = CFStringCreateWithCString(NULL, d->fs_tree_root, kCFStringEncodingUTF8);
+  CFArrayRef paths = CFArrayCreate(NULL, (const void **)&path, 1, &kCFTypeArrayCallBacks);
+  FSEventStreamContext context = { 0, self, NULL, NULL, NULL };
+  d->fs_stream = FSEventStreamCreate(NULL, _session_fs_callback, &context, paths,
+                                     kFSEventStreamEventIdSinceNow, 0.3,
+                                     kFSEventStreamCreateFlagNone);
+  CFRelease(paths);
+  CFRelease(path);
+  if(!d->fs_stream) return;
+  FSEventStreamSetDispatchQueue(d->fs_stream, dispatch_get_main_queue());
+  FSEventStreamStart(d->fs_stream);
+}
+#endif
+
+#ifndef __APPLE__
+static void _session_watch_dir(dt_lib_module_t *self, const char *path)
+{
+  dt_lib_collect_t *d = self->data;
+  if(g_hash_table_lookup(d->monitors, path)) return;
+  // every watched folder costs a descriptor; a tree with more folders than
+  // that keeps watching the shallow ones it reached first
+  if(g_hash_table_size(d->monitors) >= 1024) return;
+  GFile *file = g_file_new_for_path(path);
+  GFileMonitor *monitor = g_file_monitor_directory(file, G_FILE_MONITOR_NONE, NULL, NULL);
+  g_object_unref(file);
+  if(!monitor) return;
+  g_signal_connect(monitor, "changed", G_CALLBACK(_session_monitor_cb), self);
+  g_hash_table_insert(d->monitors, g_strdup(path), monitor);
+}
+#endif
+
+static void _session_add_tuple(GHashTable *counts, const char *path, const int status,
+                               GList **names)
+{
+  name_key_tuple_t *tuple = malloc(sizeof(name_key_tuple_t));
+  tuple->name = g_strdup(path);
+  char *folded = g_utf8_casefold(path, -1);
+  char *folded_slash = g_strconcat(folded, G_DIR_SEPARATOR_S, NULL);
+  tuple->collate_key = g_utf8_collate_key_for_filename(folded_slash, -1);
+  g_free(folded_slash);
+  g_free(folded);
+  tuple->count = counts ? GPOINTER_TO_INT(g_hash_table_lookup(counts, path)) : 0;
+  tuple->status = status;
+  *names = g_list_prepend(*names, tuple);
+}
+
+typedef struct dt_collect_scan_job_t
+{
+  dt_lib_module_t *self;
+  dt_lib_collect_t *d;
+  gint generation;
+  gchar *root;
+  gchar *key;
+  GHashTable *counts;
+  GHashTable *seen;
+  GList *names;
+  /* the listing of the previous scan: shows the tree at once and tells
+   * whether this scan found a difference */
+  GHashTable *cached_seen;
+  GList *cached_names;
+  int budget;
+} dt_collect_scan_job_t;
+
+static void _session_scan_dir(dt_collect_scan_job_t *job, const char *dir, const int depth)
+{
+  if(depth > 16) return;
+  if(g_atomic_int_get(&job->d->scan_generation) != job->generation) return;
+#ifdef _WIN32
+  GDir *gdir = g_dir_open(dir, 0, NULL);
+  if(!gdir) return;
+  const gchar *name;
+  while((name = g_dir_read_name(gdir)) != NULL)
+  {
+    if(name[0] == '.') continue;
+    gchar *path = g_build_filename(dir, name, NULL);
+    const gboolean is_dir = g_file_test(path, G_FILE_TEST_IS_DIR);
+    if(!is_dir || job->budget <= 0)
+    {
+      g_free(path);
+      continue;
+    }
+    job->budget--;
+    g_hash_table_insert(job->seen, g_strdup(path), GINT_TO_POINTER(1));
+    _session_add_tuple(job->counts, path, 1, &job->names);
+    _session_scan_dir(job, path, depth + 1);
+  }
+  g_dir_close(gdir);
+#else
+  // readdir tells a folder from a file without a stat per image
+  DIR *dirp = opendir(dir);
+  if(!dirp) return;
+  const struct dirent *entry;
+  while((entry = readdir(dirp)) != NULL)
+  {
+    if(entry->d_name[0] == '.') continue;
+    gchar *path = g_build_filename(dir, entry->d_name, NULL);
+    const gboolean is_dir = entry->d_type == DT_DIR
+      || ((entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK)
+          && g_file_test(path, G_FILE_TEST_IS_DIR));
+    if(!is_dir || job->budget <= 0)
+    {
+      g_free(path);
+      continue;
+    }
+    job->budget--;
+    g_hash_table_insert(job->seen, g_strdup(path), GINT_TO_POINTER(1));
+    _session_add_tuple(job->counts, path, 1, &job->names);
+    _session_scan_dir(job, path, depth + 1);
+  }
+  closedir(dirp);
+#endif
+}
+
+static void _session_scan_job_free(gpointer data)
+{
+  dt_collect_scan_job_t *job = data;
+  g_hash_table_destroy(job->seen);
+  g_hash_table_destroy(job->counts);
+  g_list_free_full(job->names, free_tuple);
+  if(job->cached_seen) g_hash_table_destroy(job->cached_seen);
+  if(job->cached_names) g_list_free_full(job->cached_names, free_tuple);
+  g_free(job->root);
+  g_free(job->key);
+  g_free(job);
+}
+
+/* the folders found by the last scan of root, one per line below the root,
+ * kept in the config directory so that the tree shows at once */
+static gchar *_session_scan_cache_path(const char *root)
+{
+  char configdir[PATH_MAX] = { 0 };
+  dt_loc_get_user_config_dir(configdir, sizeof(configdir));
+  GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA1);
+  g_checksum_update(sum, (const guchar *)root, -1);
+  gchar *name = g_strdup_printf("%s.txt", g_checksum_get_string(sum));
+  g_checksum_free(sum);
+  gchar *dir = g_build_filename(configdir, "folder-tree-cache", NULL);
+  gchar *path = g_build_filename(dir, name, NULL);
+  g_free(name);
+  g_free(dir);
+  return path;
+}
+
+static gboolean _session_scan_load_cache(dt_collect_scan_job_t *job)
+{
+  gchar *path = _session_scan_cache_path(job->root);
+  gchar *content = NULL;
+  const gboolean ok = g_file_get_contents(path, &content, NULL, NULL);
+  g_free(path);
+  if(!ok) return FALSE;
+  gchar **lines = g_strsplit(content, "\n", -1);
+  g_free(content);
+  if(!lines || g_strcmp0(lines[0], "v1"))
+  {
+    g_strfreev(lines);
+    return FALSE;
+  }
+  job->cached_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  for(guint i = 1; lines[i]; i++)
+  {
+    if(!lines[i][0]) continue;
+    gchar *folder = !g_strcmp0(lines[i], ".") ? g_strdup(job->root)
+                  : g_build_filename(job->root, lines[i], NULL);
+    if(g_hash_table_lookup(job->cached_seen, folder))
+      g_free(folder);
+    else
+    {
+      g_hash_table_insert(job->cached_seen, folder, GINT_TO_POINTER(1));
+      _session_add_tuple(job->counts, folder, 1, &job->cached_names);
+    }
+  }
+  g_strfreev(lines);
+  return job->cached_names != NULL;
+}
+
+static void _session_scan_save_cache(dt_collect_scan_job_t *job)
+{
+  gchar *path = _session_scan_cache_path(job->root);
+  gchar *dir = g_path_get_dirname(path);
+  g_mkdir_with_parents(dir, 0755);
+  g_free(dir);
+  GString *out = g_string_new("v1\n");
+  const gsize root_len = strlen(job->root);
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, job->seen);
+  while(g_hash_table_iter_next(&iter, &key, NULL))
+  {
+    const char *folder = key;
+    const char *rel = NULL;
+    if(!g_strcmp0(folder, job->root))
+      rel = "";
+    else if(g_str_has_prefix(folder, job->root) && folder[root_len] == G_DIR_SEPARATOR)
+      rel = folder + root_len + 1;
+    // a folder name with a line break cannot be kept in this format
+    if(!rel || strchr(rel, '\n')) continue;
+    if(*rel)
+      g_string_append(out, rel);
+    else
+      g_string_append_c(out, '.');
+    g_string_append_c(out, '\n');
+  }
+  gchar *tmp = g_strdup_printf("%s.tmp", path);
+  if(g_file_set_contents(tmp, out->str, out->len, NULL)) g_rename(tmp, path);
+  else g_unlink(tmp);
+  g_free(tmp);
+  g_string_free(out, TRUE);
+  g_free(path);
+}
+
+static gboolean _session_scan_same_set(GHashTable *a, GHashTable *b)
+{
+  if(!b || g_hash_table_size(a) != g_hash_table_size(b)) return FALSE;
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, a);
+  while(g_hash_table_iter_next(&iter, &key, NULL))
+    if(!g_hash_table_lookup(b, key)) return FALSE;
+  return TRUE;
+}
+
+static gboolean _session_scan_done(gpointer data)
+{
+  dt_collect_scan_job_t *job = data;
+  dt_lib_module_t *self = job->self;
+  dt_lib_collect_t *d = job->d;
+  g_mutex_lock(&d->scan_mutex);
+  d->scan_idle_id = 0;
+  g_mutex_unlock(&d->scan_mutex);
+  const gboolean stale = g_atomic_int_get(&d->scan_generation) != job->generation;
+  if(stale)
+    return G_SOURCE_REMOVE;
+
+  // film rolls below the root whose folder is gone stay listed, struck through
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT folder FROM main.film_rolls", -1, &stmt, NULL);
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const gchar *folder = (const gchar *)sqlite3_column_text(stmt, 0);
+    if(folder && !g_hash_table_lookup(job->seen, folder)
+       && g_str_has_prefix(folder, job->root) && folder[strlen(job->root)] == G_DIR_SEPARATOR)
+      _session_add_tuple(job->counts, folder, 0, &job->names);
+  }
+  sqlite3_finalize(stmt);
+
+  // keep the watchers in step with the folders that exist
+#ifndef __APPLE__
+  GHashTableIter iter;
+  gpointer key;
+  g_hash_table_iter_init(&iter, job->seen);
+  while(g_hash_table_iter_next(&iter, &key, NULL))
+    _session_watch_dir(self, (const char *)key);
+  GList *drop = NULL;
+  g_hash_table_iter_init(&iter, d->monitors);
+  while(g_hash_table_iter_next(&iter, &key, NULL))
+    if(!g_hash_table_lookup(job->seen, key)) drop = g_list_prepend(drop, g_strdup(key));
+  for(GList *l = drop; l; l = l->next)
+  {
+    GFileMonitor *monitor = g_hash_table_lookup(d->monitors, l->data);
+    if(monitor) g_file_monitor_cancel(monitor);
+    g_hash_table_remove(d->monitors, l->data);
+  }
+  g_list_free_full(drop, g_free);
+#endif
+
+  // the tree was built from the cached listing already: rebuild it only when
+  // the folders really differ, and keep the listing for the next start
+  const gboolean changed = !_session_scan_same_set(job->seen, job->cached_seen);
+  if(changed) _session_scan_save_cache(job);
+  g_free(d->scan_pending_key);
+  d->scan_pending_key = NULL;
+
+  if(changed || g_strcmp0(d->scan_key, job->key) || d->view_rule == -1)
+  {
+    if(d->scan_result) g_list_free_full(d->scan_result, free_tuple);
+    d->scan_result = job->names;
+    job->names = NULL;
+    g_free(d->scan_key);
+    d->scan_key = g_strdup(job->key);
+    d->view_rule = -1;
+    _lib_collect_gui_update(self);
+  }
+  // the folders moved while this scan was busy: one more, now that it is done
+  if(d->scan_dirty)
+  {
+    d->scan_dirty = FALSE;
+    _session_schedule_resync(self);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static gpointer _session_scan_thread(gpointer data)
+{
+  dt_collect_scan_job_t *job = data;
+  dt_lib_collect_t *d = job->d;
+  _session_scan_dir(job, job->root, 0);
+
+  g_mutex_lock(&d->scan_mutex);
+  const gboolean stale = d->scan_abort || g_atomic_int_get(&d->scan_generation) != job->generation;
+  if(stale)
+  {
+    d->scan_running--;
+    g_cond_signal(&d->scan_cond);
+    g_mutex_unlock(&d->scan_mutex);
+    _session_scan_job_free(job);
+    return NULL;
+  }
+  d->scan_idle_id = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, _session_scan_done, job,
+                                    _session_scan_job_free);
+  d->scan_running--;
+  g_cond_signal(&d->scan_cond);
+  g_mutex_unlock(&d->scan_mutex);
+  return NULL;
+}
+
+/* starts a fresh scan of the sessions tree. the counts come from the
+ * database on the gui thread; reading the directories is what takes long on
+ * a large tree and runs on a worker thread. the listing of the previous
+ * scan, when there is one, is handed to the tree right away: returns then */
+static gboolean _session_scan_start(dt_lib_module_t *self, const gchar *where_ext,
+                                    const gchar *root)
+{
+  dt_lib_collect_t *d = self->data;
+  g_atomic_int_add(&d->scan_generation, 1);
+  if(d->scan_result) g_list_free_full(d->scan_result, free_tuple);
+  d->scan_result = NULL;
+  g_free(d->scan_key);
+  d->scan_key = NULL;
+
+  if(!root || !g_file_test(root, G_FILE_TEST_IS_DIR)) return FALSE;
+  g_free(d->fs_tree_root);
+  d->fs_tree_root = g_strdup(root);
+#ifdef __APPLE__
+  // from here on changes are seen that the scan may have to be repeated for
+  _session_watch_root(self);
+#endif
+
+  dt_collect_scan_job_t *job = g_new0(dt_collect_scan_job_t, 1);
+  job->self = self;
+  job->d = d;
+  job->generation = g_atomic_int_get(&d->scan_generation);
+  job->root = g_strdup(root);
+  job->key = g_strdup_printf("%s\n%s", where_ext ? where_ext : "", root);
+  job->counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  job->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  job->budget = 20000;
+
+  gchar *query = g_strdup_printf("SELECT fr.folder, COUNT(*) FROM main.images AS mi"
+                                 " JOIN main.film_rolls AS fr ON mi.film_id = fr.id"
+                                 " WHERE %s GROUP BY fr.folder", where_ext);
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const gchar *folder = (const gchar *)sqlite3_column_text(stmt, 0);
+    if(folder)
+      g_hash_table_insert(job->counts, g_strdup(folder), GINT_TO_POINTER(sqlite3_column_int(stmt, 1)));
+  }
+  sqlite3_finalize(stmt);
+  g_free(query);
+
+  g_hash_table_insert(job->seen, g_strdup(root), GINT_TO_POINTER(1));
+  _session_add_tuple(job->counts, root, 1, &job->names);
+
+  // the tree shows the listing of the previous scan at once; the worker
+  // checks it against the disk and the tree is rebuilt when it differs
+  gboolean cached = FALSE;
+  if(_session_scan_load_cache(job))
+  {
+    // film rolls below the root whose folder is gone stay listed, struck through
+    sqlite3_stmt *roll = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT folder FROM main.film_rolls", -1, &roll, NULL);
+    while(sqlite3_step(roll) == SQLITE_ROW)
+    {
+      const gchar *folder = (const gchar *)sqlite3_column_text(roll, 0);
+      if(folder && !g_hash_table_lookup(job->cached_seen, folder)
+         && g_str_has_prefix(folder, root) && folder[strlen(root)] == G_DIR_SEPARATOR)
+        _session_add_tuple(job->counts, folder, 0, &job->cached_names);
+    }
+    sqlite3_finalize(roll);
+    d->scan_result = job->cached_names;
+    job->cached_names = NULL;
+    d->scan_key = g_strdup(job->key);
+    cached = TRUE;
+  }
+
+  g_mutex_lock(&d->scan_mutex);
+  if(d->scan_abort)
+  {
+    g_mutex_unlock(&d->scan_mutex);
+    _session_scan_job_free(job);
+    return cached;
+  }
+  d->scan_running++;
+  g_free(d->scan_pending_key);
+  d->scan_pending_key = g_strdup(job->key);
+  g_thread_unref(g_thread_new("dt-collect-scan", _session_scan_thread, job));
+  g_mutex_unlock(&d->scan_mutex);
+  return cached;
+}
+
+/* the components of path below the sessions root's parent, as the folders
+ * tree shows them: the tree starts at the root, whose own name is the
+ * first component */
+static char **_session_split_path(const char *path, const char *root)
+{
+  char **all = split_path(path);
+  if(!all) return NULL;
+  int skip = 0;
+  gchar **parts = g_strsplit(root, G_DIR_SEPARATOR_S, -1);
+  for(gchar **p = parts; *p; p++)
+    if(**p) skip++;
+  g_strfreev(parts);
+  skip--;
+  const int len = string_array_length(all);
+  if(skip < 0 || skip >= len) skip = len - 1;
+  char **result = g_new0(char *, len - skip + 1);
+  for(int i = 0; i < len - skip; i++) result[i] = g_strdup(all[skip + i]);
+  g_strfreev(all);
+  return result;
+}
+
+static int _session_image_count(const gchar *root)
+{
+  int count = 0;
+  sqlite3_stmt *stmt = NULL;
+  if(!g_strcmp0(root, dt_session_active_root()))
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT COUNT(*) FROM main.images",
+                                -1, &stmt, NULL);
+    if(sqlite3_step(stmt) == SQLITE_ROW) count = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return count;
+  }
+  // the other sessions are closed: a short read-only look into their database
+  gchar *db_path = dt_session_db_path(root);
+  sqlite3 *db = NULL;
+  if(db_path && sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK)
+  {
+    if(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM main.images", -1, &stmt, NULL) == SQLITE_OK)
+    {
+      if(sqlite3_step(stmt) == SQLITE_ROW) count = sqlite3_column_int(stmt, 0);
+      sqlite3_finalize(stmt);
+    }
+  }
+  if(db) sqlite3_close(db);
+  g_free(db_path);
+  return count;
+}
+
+/* the recently opened sessions as rows of the film roll list, the open
+ * session marked with a star */
+static GList *_session_list_rows(void)
+{
+  GList *rows = NULL;
+  GList *sessions = dt_session_list();
+  for(GList *l = sessions; l; l = l->next)
+  {
+    const gchar *root = (const gchar *)l->data;
+    filmroll_row_t *r = g_malloc0(sizeof(*r));
+    gchar *base = g_path_get_basename(root);
+    r->folder = !g_strcmp0(root, dt_session_active_root())
+      ? g_strdup_printf("* %s", base) : g_strdup(base);
+    g_free(base);
+    r->value = g_strdup(root);
+    r->id = 0;
+    r->count = _session_image_count(root);
+    r->status = 0;
+    rows = g_list_append(rows, r);
+  }
+  g_list_free_full(sessions, g_free);
+  return rows;
+}
+
+/* the session a click on this row opens, NULL when the row belongs to the
+ * open session or to no session at all */
+static gchar *_session_row_target(const int property, const gchar *text)
+{
+  if(!dt_session_is_active() || !text || !*text) return NULL;
+  gchar *plain = _folder_plain_path(text);
+  gchar *result = NULL;
+  const size_t n = strlen(dt_session_active_root());
+  const gboolean inside = !strncmp(plain, dt_session_active_root(), n)
+                          && (!plain[n] || plain[n] == G_DIR_SEPARATOR);
+  if(!inside)
+  {
+    if(property == DT_COLLECTION_PROP_FILMROLL)
+      result = g_file_test(plain, G_FILE_TEST_IS_DIR) ? g_strdup(plain) : NULL;
+    else
+      result = dt_session_root_for_folder(plain, NULL);
+  }
+  g_free(plain);
+  return result;
+}
+
+static void _view_popup_menu_onRenameSession(GSimpleAction *action, GVariant *parameter,
+                                             gpointer user_data)
+{
+  (void)action; (void)parameter;
+  GtkTreeView *treeview = GTK_TREE_VIEW(user_data);
+  dt_lib_module_t *self = darktable.view_manager->proxy.module_collect.module;
+  if(!self) return;
+  dt_lib_collect_t *d = self->data;
+
+  GtkTreeModel *model = gtk_tree_view_get_model(treeview);
+  GtkTreeIter iter;
+  if(!gtk_tree_selection_get_selected(gtk_tree_view_get_selection(treeview), &model, &iter))
+    return;
+  gchar *text = NULL;
+  gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &text, -1);
+  gchar *plain = _folder_plain_path(text);
+  g_free(text);
+  gchar *root = dt_session_root_for_folder(plain, NULL);
+  g_free(plain);
+  if(!root) return;
+
+  GtkWidget *dialog = gtk_dialog_new_with_buttons(
+    _("rename session"),
+    GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
+    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+    _("_cancel"), GTK_RESPONSE_CANCEL, _("_rename"), GTK_RESPONSE_ACCEPT, NULL);
+  GtkWidget *entry = gtk_entry_new();
+  gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+  gchar *base = g_path_get_basename(root);
+  gtk_entry_set_text(GTK_ENTRY(entry), base);
+  g_free(base);
+  dt_gui_dialog_add(GTK_DIALOG(dialog),
+                    dt_gui_hbox(gtk_label_new(_("name: ")), dt_gui_expand(entry)));
+  gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+#ifdef GDK_WINDOWING_QUARTZ
+  dt_osx_disallow_fullscreen(dialog);
+#endif
+  gtk_widget_show_all(dialog);
+
+  if(dt_gui_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
+  {
+    gboolean pending = FALSE;
+    GError *error = NULL;
+    gchar *renamed = dt_session_rename(root, gtk_entry_get_text(GTK_ENTRY(entry)),
+                                       &pending, &error);
+    if(renamed)
+    {
+      /* the open session moves with its library closed, in place */
+      if(pending)
+        dt_session_request_switch(renamed);
+      else
+      {
+        d->view_rule = -1;
+        _lib_collect_gui_update(self);
+      }
+      g_free(renamed);
+    }
+    else if(error)
+    {
+      dt_control_log(_("cannot rename session: %s"), error->message);
+      g_error_free(error);
+    }
+  }
+  gtk_widget_destroy(dialog);
+  g_free(root);
+}
+
 static void _tree_view(dt_lib_collect_rule_t *dr)
 {
   // update related list
@@ -1577,6 +2316,30 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 
   set_properties(dr);
 
+  // session folders are listed from the file system: the scan runs on a
+  // worker thread, so a rebuild waits for its result instead of holding up
+  // the gui thread; the tree that is showing stays until then
+  if(property == DT_COLLECTION_PROP_FOLDERS && d->view_rule != property && dt_session_is_active())
+  {
+    gchar *where_ext = dt_collection_get_extended_where(darktable.collection, dr->num);
+    gchar *root = dt_session_tree_root();
+    gchar *key = g_strdup_printf("%s\n%s", where_ext ? where_ext : "", root ? root : "");
+    // the tree on show belongs to another root or rule: hide it rather than
+    // let it pass for the folders that are being loaded
+    const gboolean foreign = d->view_rule == property && g_strcmp0(key, d->scan_key);
+    gboolean ready = d->scan_result && !g_strcmp0(key, d->scan_key);
+    if(!ready && g_strcmp0(key, d->scan_pending_key))
+      ready = _session_scan_start(get_collect(dr)->module, where_ext, root);
+    g_free(where_ext);
+    g_free(root);
+    g_free(key);
+    if(!ready)
+    {
+      if(foreign) gtk_widget_hide(GTK_WIDGET(d->view));
+      return;
+    }
+  }
+
   GtkTreeModel *model =
     gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(d->treefilter));
   // since we'll be inserting elements in the same order that we want
@@ -1602,6 +2365,19 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
     /* query construction */
     gchar *where_ext = dt_collection_get_extended_where(darktable.collection, dr->num);
     gchar *query = NULL;
+    GList *sorted_names = NULL;
+    guint index = 0;
+    // in a session the folders come from the file system, not from the
+    // film rolls, so that empty folders show and renames are followed; the
+    // result of the background scan was picked up above
+    gboolean from_fs = FALSE;
+    if(property == DT_COLLECTION_PROP_FOLDERS && dt_session_is_active() && d->scan_result)
+    {
+      from_fs = TRUE;
+      sorted_names = d->scan_result;
+      d->scan_result = NULL;
+    }
+    if(!from_fs)
     switch(property)
     {
       case DT_COLLECTION_PROP_FOLDERS:
@@ -1758,7 +2534,8 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 
     g_free(where_ext);
 
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+    if(!from_fs)
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
 
     char **last_tokens = NULL;
     int last_tokens_length = 0;
@@ -1766,9 +2543,7 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 
     // we need to sort the names ourselves and not let sqlite handle this
     // because it knows nothing about path separators.
-    GList *sorted_names = NULL;
-    guint index = 0;
-    while(sqlite3_step(stmt) == SQLITE_ROW)
+    while(!from_fs && sqlite3_step(stmt) == SQLITE_ROW)
     {
       char *name;
       if(_is_time_property(property) || property == DT_COLLECTION_PROP_DAY)
@@ -1820,7 +2595,7 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
                         : -1;
       sorted_names = g_list_prepend(sorted_names, tuple);
     }
-    sqlite3_finalize(stmt);
+    if(!from_fs) sqlite3_finalize(stmt);
     g_free(query);
 
     // this order should not be altered. the right feeding of the tree relies on it.
@@ -1885,7 +2660,7 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
       {
         char **tokens;
         if(property == DT_COLLECTION_PROP_FOLDERS)
-          tokens = split_path(name);
+          tokens = from_fs ? _session_split_path(name, d->fs_tree_root) : split_path(name);
         else if(property == DT_COLLECTION_PROP_DAY)
           tokens = g_strsplit(name, ":", -1);
         else if(_is_time_property(property))
@@ -1920,7 +2695,20 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 
           char *pth = NULL;
 #ifndef _WIN32
-          if(property == DT_COLLECTION_PROP_FOLDERS) pth = g_strdup("/");
+          // the file system tree starts at the sessions root, not at "/"
+          if(property == DT_COLLECTION_PROP_FOLDERS)
+          {
+            // the token loop appends "<token>/", so the base carries the
+            // separator up front
+            if(from_fs)
+            {
+              gchar *pdir = g_path_get_dirname(d->fs_tree_root);
+              pth = !strcmp(pdir, "/") ? g_strdup("/") : g_strconcat(pdir, "/", NULL);
+              g_free(pdir);
+            }
+            else
+              pth = g_strdup("/");
+          }
 #endif
           for(int i = 0; i < common_length; i++)
             dt_util_str_cat(&pth, format_separator, tokens[i]);
@@ -2504,13 +3292,19 @@ static void _list_view(dt_lib_collect_rule_t *dr)
 
     g_free(where_ext);
 
-    if(strlen(query) > 0)
+    // in a session the film roll list shows the recently opened sessions,
+    // most recent first, instead of the film rolls
+    GList *session_rows = (property == DT_COLLECTION_PROP_FILMROLL && dt_session_is_active())
+                          ? _session_list_rows() : NULL;
+
+    if(strlen(query) > 0 || session_rows)
     {
-      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+      if(!session_rows)
+        DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
 
-      GList *rows = NULL;
+      GList *rows = session_rows;
 
-      while(sqlite3_step(stmt) == SQLITE_ROW)
+      while(!session_rows && sqlite3_step(stmt) == SQLITE_ROW)
       {
         const gchar *value = (gchar *)sqlite3_column_text(stmt, 0);
         const char *folder = (const char *)sqlite3_column_text(stmt, 0);
@@ -2615,26 +3409,30 @@ static void _list_view(dt_lib_collect_rule_t *dr)
 
       if(property == DT_COLLECTION_PROP_FILMROLL)
       {
-        const gboolean sort_by_import_time =
-          dt_conf_is_equal("plugins/collect/filmroll_sort", "import time");
-        const gboolean sort_by_folder_name =
-          dt_conf_is_equal("plugins/collect/filmroll_sort", "folder name");
+        // the sessions keep the order of their last opening
+        if(!session_rows)
+        {
+          const gboolean sort_by_import_time =
+            dt_conf_is_equal("plugins/collect/filmroll_sort", "import time");
+          const gboolean sort_by_folder_name =
+            dt_conf_is_equal("plugins/collect/filmroll_sort", "folder name");
 
-        if(sort_by_import_time)
-        {
-          rows = g_list_sort(rows, _sort_filmroll_by_id);
-        }
-        else if(sort_by_folder_name)
-        {
-          rows = g_list_sort(rows, _sort_filmroll_rows);
-        }
-        else
-        {
-          rows = g_list_sort(rows, _sort_filmroll_by_display_name);
-        }
+          if(sort_by_import_time)
+          {
+            rows = g_list_sort(rows, _sort_filmroll_by_id);
+          }
+          else if(sort_by_folder_name)
+          {
+            rows = g_list_sort(rows, _sort_filmroll_rows);
+          }
+          else
+          {
+            rows = g_list_sort(rows, _sort_filmroll_by_display_name);
+          }
 
-        if(sort_descending)
-          rows = g_list_reverse(rows);
+          if(sort_descending)
+            rows = g_list_reverse(rows);
+        }
 
         for(GList *l = rows; l; l = l->next)
         {
@@ -2668,7 +3466,7 @@ static void _list_view(dt_lib_collect_rule_t *dr)
         rows = NULL;
       }
 
-      sqlite3_finalize(stmt);
+      if(!session_rows) sqlite3_finalize(stmt);
     }
 
     gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(d->view), DT_LIB_COLLECT_COL_TOOLTIP);
@@ -3098,6 +3896,15 @@ static gboolean _fixup_stale_selection(dt_lib_collect_t *d)
 
   gchar *folder = _folder_plain_path(text);
 
+  // the film roll rule "open session" is the session folder itself, which
+  // is no film roll and must not be repointed at one of them
+  if(dt_session_is_active() && !g_strcmp0(folder, dt_session_active_root()))
+  {
+    g_free(folder);
+    g_free(text);
+    return FALSE;
+  }
+
   // a free-form search string with a wildcard (e.g. "%007") is no path; only
   // selections from the tree store absolute paths
   if(!g_path_is_absolute(folder))
@@ -3161,7 +3968,9 @@ static void combo_changed(GtkWidget *combo,
      && has_text)
   {
     gchar *folder = _folder_plain_path(cur_text);
-    resolved_filmroll = _filmroll_for_folder(folder);
+    // in a session the list holds sessions: the folder's session is the row
+    resolved_filmroll = dt_session_is_active() ? dt_session_root_for_folder(folder, NULL) : NULL;
+    if(!resolved_filmroll) resolved_filmroll = _filmroll_for_folder(folder);
     g_free(folder);
   }
 
@@ -3328,6 +4137,27 @@ static void row_activated_with_event(GtkTreeView *view,
     }
   }
   g_list_free_full(sels, (GDestroyNotify)gtk_tree_path_free);
+
+  // a row of another session opens that session, keeping this rule on the
+  // row so that it is selected there
+  if(dt_session_is_active())
+  {
+    gchar *target = _session_row_target(item, text);
+    if(target)
+    {
+      char confname[200] = { 0 };
+      snprintf(confname, sizeof(confname), "plugins/lighttable/collect/string%1d", active);
+      dt_conf_set_string(confname, text);
+      snprintf(confname, sizeof(confname), "plugins/lighttable/collect/item%1d", active);
+      dt_conf_set_int(confname, item);
+      g_free(text);
+      dt_session_set_last(target);
+      dt_session_request_switch(target);
+      g_free(target);
+      gtk_widget_grab_focus(dt_ui_center(darktable.gui->ui));
+      return;
+    }
+  }
 
   g_signal_handlers_block_matched(d->rule[active].text,
                                   G_SIGNAL_MATCH_FUNC, 0, 0, NULL, entry_changed, NULL);
@@ -4330,6 +5160,10 @@ static gboolean _is_typed_search(const char *text)
 void gui_init(dt_lib_module_t *self)
 {
   dt_lib_collect_t *d = self->data = calloc(1, sizeof(dt_lib_collect_t));
+  d->module = self;
+  d->monitors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+  g_mutex_init(&d->scan_mutex);
+  g_cond_init(&d->scan_cond);
 
   self->widget = dt_gui_vbox();
   dt_gui_add_class(self->widget, "dt_spacing_sw");
@@ -4531,6 +5365,38 @@ void gui_cleanup(dt_lib_module_t *self)
   g_object_unref(d->treefilter);
   g_object_unref(d->listfilter);
   g_object_unref(d->vmonitor);
+
+  if(d->fs_resync_id) g_source_remove(d->fs_resync_id);
+  g_hash_table_foreach(d->monitors, (GHFunc)_session_monitor_cancel, NULL);
+  g_hash_table_destroy(d->monitors);
+  g_free(d->fs_tree_root);
+
+  // a scan still running is stale now; wait for it to notice and leave
+  g_atomic_int_add(&d->scan_generation, 1);
+  g_mutex_lock(&d->scan_mutex);
+  d->scan_abort = TRUE;
+  if(d->scan_idle_id)
+  {
+    g_source_remove(d->scan_idle_id);
+    d->scan_idle_id = 0;
+  }
+  while(d->scan_running > 0)
+    g_cond_wait(&d->scan_cond, &d->scan_mutex);
+  g_mutex_unlock(&d->scan_mutex);
+  if(d->scan_result) g_list_free_full(d->scan_result, free_tuple);
+  g_free(d->scan_key);
+  g_free(d->scan_pending_key);
+  g_mutex_clear(&d->scan_mutex);
+  g_cond_clear(&d->scan_cond);
+#ifdef __APPLE__
+  if(d->fs_stream)
+  {
+    FSEventStreamStop(d->fs_stream);
+    FSEventStreamInvalidate(d->fs_stream);
+    FSEventStreamRelease(d->fs_stream);
+  }
+  g_free(d->fs_stream_root);
+#endif
 
   g_object_unref(d->action_group);
 

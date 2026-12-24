@@ -274,7 +274,31 @@ dt_image_t *dt_image_cache_get(const dt_imgid_t imgid,
   ASAN_UNPOISON_MEMORY_REGION(entry->data, sizeof(dt_image_t));
   dt_image_t *img = entry->data;
   img->cache_entry = entry;
+  if(!dt_is_valid_imgid(img->id))
+  {
+    // the allocation callback found no such image in the database (an id
+    // remembered from another library, or a deleted image): drop the
+    // placeholder, otherwise every later lookup waits on its held lock
+    dt_cache_release(&cache->cache, entry);
+    dt_cache_remove(&cache->cache, imgid);
+    return NULL;
+  }
   return img;
+}
+
+/* the image for reading, like dt_image_cache_get(imgid, 'r'), but without
+ * waiting when another thread is writing it right now (a thumbnail being
+ * generated from the raw holds the write lock for seconds): NULL then, so
+ * the gui can skip this frame instead of freezing. an image that is merely
+ * not loaded yet is loaded, nothing contends for that */
+dt_image_t *dt_image_cache_tryget(const dt_imgid_t imgid)
+{
+  dt_image_cache_t *cache = darktable.image_cache;
+  if(!cache || !dt_is_valid_imgid(imgid)) return NULL;
+  dt_image_t *img = dt_image_cache_testget(imgid, 'r');
+  if(img) return img;
+  if(dt_cache_contains(&cache->cache, imgid)) return NULL;
+  return dt_image_cache_get(imgid, 'r');
 }
 
 dt_image_t *dt_image_cache_testget(const dt_imgid_t imgid,
@@ -309,7 +333,7 @@ dt_image_t *dt_image_cache_testget(const dt_imgid_t imgid,
 // drops the read lock on an image struct
 void dt_image_cache_read_release(const dt_image_t *img)
 {
-  if(!img || !dt_is_valid_imgid(img->id)) return;
+  if(!img || !img->cache_entry) return;
   // just force the dt_image_t struct to make sure it has been locked before.
   dt_image_cache_t *cache = darktable.image_cache;
   if(cache) dt_cache_release(&cache->cache, img->cache_entry);

@@ -27,6 +27,7 @@
   </dttab>
   <dttab name="storage" title="storage">
     <section name="database" title="database"/>
+    <section name="sessions" title="sessions"/>
     <section name="XMP" title="XMP sidecar files"/>
   </dttab>
   <dttab name="misc" title="miscellaneous">
@@ -369,6 +370,13 @@
     <default></default>
     <shortdescription>raw file extensions to be processed by libraw</shortdescription>
     <longdescription>space-delimited list of raw file extensions (without a leading dot, in lowercase) to be processed by libraw instead of rawspeed.</longdescription>
+  </dtconfig>
+  <dtconfig prefs="storage" section="sessions">
+    <name>session/root_directory</name>
+    <type>dir</type>
+    <default>$(home)</default>
+    <shortdescription>sessions root directory</shortdescription>
+    <longdescription>folder holding the session projects. the folder collection lists it recursively and follows changes made in the file manager, copy &amp; import creates each new project below it. leave at the home directory to use the opened session's own folder instead.</longdescription>
   </dtconfig>
   <dtconfig prefs="storage" section="XMP">
     <name>write_sidecar_files</name>

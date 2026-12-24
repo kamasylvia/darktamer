@@ -22,6 +22,7 @@
 #include "common/exif.h"
 #include "common/metadata.h"
 #include "common/datetime.h"
+#include "common/session.h"
 #include "control/conf.h"
 #include "control/control.h"
 
@@ -2009,7 +2010,32 @@ static void _set_expander_content(GtkWidget *rbox,
   gtk_grid_attach_next_to(grid, hbox, gtk_grid_get_child_at(grid, 0, line - 1),
                           GTK_POS_RIGHT, 1, 1);
 
-  dt_gui_preferences_string(grid, "session/sub_directory_pattern", 0, line++);
+  GtkWidget *subdir = dt_gui_preferences_string(grid, "session/sub_directory_pattern", 0, line++);
+  if(dt_session_is_active())
+  {
+    // a session keeps its imports: below the sessions root chosen in the
+    // preferences (film roll name appended), else in its own Capture/RAW
+    // folder, which leaves no choice to make here. the entry only shows
+    // where the files go; it must not overwrite the stored base pattern
+    gchar *root = dt_session_root_directory();
+    gchar *capture = root ? NULL : dt_session_capture_dir();
+    const guint changed = g_signal_lookup("changed", GTK_TYPE_ENTRY);
+    g_signal_handlers_block_matched(basedir, G_SIGNAL_MATCH_ID, changed, 0, NULL, NULL, NULL);
+    gtk_entry_set_text(GTK_ENTRY(basedir), root ? root : capture);
+    g_signal_handlers_unblock_matched(basedir, G_SIGNAL_MATCH_ID, changed, 0, NULL, NULL, NULL);
+    gtk_widget_set_sensitive(basedir, FALSE);
+    gtk_widget_set_sensitive(browsedir, FALSE);
+    if(root)
+      gtk_widget_set_tooltip_text(basedir, _("sessions root directory, set in the preferences"));
+    else
+    {
+      gtk_widget_set_tooltip_text(basedir, _("imports go to the open session's Capture/RAW folder"));
+      gtk_widget_set_tooltip_text(subdir, _("imports go to the open session's Capture/RAW folder"));
+      gtk_widget_set_sensitive(subdir, FALSE);
+    }
+    g_free(capture);
+    g_free(root);
+  }
   GtkWidget *usefn = dt_gui_preferences_bool(grid, "session/use_filename", 0,
                                              line++, FALSE);
   d->from.fn_line = line;
@@ -2266,6 +2292,24 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
           break;
         }
         dt_gui_preferences_string_reset(d->from.datetime);
+      }
+      if(d->import_case == DT_IMPORT_INPLACE
+         && dt_session_route_import_inplace(imgs, datetime_override))
+      {
+        g_list_free_full(imgs, g_free);
+        imgs = NULL;
+        _import_cancel(self);
+        g_free(folder);
+        break;
+      }
+      if(d->import_case == DT_IMPORT_COPY
+         && dt_session_route_copy_import(imgs, datetime_override))
+      {
+        g_list_free_full(imgs, g_free);
+        imgs = NULL;
+        _import_cancel(self);
+        g_free(folder);
+        break;
       }
 #ifdef HAVE_GPHOTO2
       if(d->import_case == DT_IMPORT_CAMERA)

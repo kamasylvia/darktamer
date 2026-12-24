@@ -76,6 +76,9 @@ typedef struct dt_database_t
 
   gchar *error_message, *error_dbfilename;
   int error_other_pid;
+  /* a lock file of a dead process was taken over: the last run did not end
+   * cleanly, so the library is worth a full check */
+  gboolean stale_lock;
 } dt_database_t;
 
 
@@ -4025,6 +4028,7 @@ lock_again:
             // The other process appears to no longer exist. So we can safely
             // unlink the .lock file and try again, hopefully we will be able
             // to create a new .lock file and thus take over the lock.
+            db->stale_lock = TRUE;
             close(fd);  // close the file, otherwise g_unlink will fail
             g_unlink(*lockfile);
             // Let's limit the number of attempts. This avoids a theoretically
@@ -4622,7 +4626,13 @@ start:
     }
   }
 
-  gchar* libdb_status = _get_pragma_string_val(db->handle, "main.quick_check");
+  /* quick_check reads the whole library. after a clean close that only
+   * costs time, on an external disk tens of seconds at every start and
+   * session switch, so it runs after a crash (the stale lock file says so)
+   * or when DT_DB_QUICK_CHECK is set in the environment */
+  gchar* libdb_status = (db->stale_lock || g_getenv("DT_DB_QUICK_CHECK"))
+    ? _get_pragma_string_val(db->handle, "main.quick_check")
+    : g_strdup("ok");
   // next we are looking at the library database
   // does the db contain the new 'db_info' table?
   rc = sqlite3_prepare_v2(db->handle,
@@ -4924,6 +4934,125 @@ void dt_database_destroy(const dt_database_t *db)
 sqlite3 *dt_database_get(const dt_database_t *db)
 {
   return db ? db->handle : NULL;
+}
+
+/* the locks go before dt_database_init takes them again for the next open */
+static void _release_locks(dt_database_t *db)
+{
+  if(db->lockfile_library)
+  {
+    g_unlink(db->lockfile_library);
+    g_free(db->lockfile_library);
+    db->lockfile_library = NULL;
+  }
+  if(db->lockfile_data)
+  {
+    g_unlink(db->lockfile_data);
+    g_free(db->lockfile_data);
+    db->lockfile_data = NULL;
+  }
+  db->lock_acquired = FALSE;
+}
+
+/* make the freshly opened connection the one behind db */
+static void _adopt(dt_database_t *db, dt_database_t *fresh)
+{
+  db->handle = fresh->handle;
+  fresh->handle = NULL;
+  db->lock_acquired = fresh->lock_acquired;
+  g_free(db->dbfilename_library);
+  db->dbfilename_library = fresh->dbfilename_library;
+  fresh->dbfilename_library = NULL;
+  g_free(db->lockfile_library);
+  db->lockfile_library = fresh->lockfile_library;
+  fresh->lockfile_library = NULL;
+  g_free(db->dbfilename_data);
+  db->dbfilename_data = fresh->dbfilename_data;
+  fresh->dbfilename_data = NULL;
+  g_free(db->lockfile_data);
+  db->lockfile_data = fresh->lockfile_data;
+  fresh->lockfile_data = NULL;
+  g_free(db->error_message);
+  db->error_message = NULL;
+  db->error_dbfilename = NULL;
+  db->error_other_pid = 0;
+  g_free(fresh);
+}
+
+static void _discard(dt_database_t *fresh)
+{
+  if(!fresh) return;
+  if(fresh->lockfile_library) g_unlink(fresh->lockfile_library);
+  if(fresh->lockfile_data) g_unlink(fresh->lockfile_data);
+  if(fresh->handle) sqlite3_close_v2(fresh->handle);
+  g_free(fresh->lockfile_library);
+  g_free(fresh->lockfile_data);
+  g_free(fresh->dbfilename_library);
+  g_free(fresh->dbfilename_data);
+  g_free(fresh);
+}
+
+static gboolean _transaction_in_progress(const dt_database_t *db)
+{
+  if(!db->handle) return FALSE;
+  if(dt_atomic_get_int(&_trxid) != 0 || !sqlite3_get_autocommit(db->handle))
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[db_switch] transaction in progress, not switching library");
+    return TRUE;
+  }
+  return FALSE;
+}
+
+void dt_database_close_library(dt_database_t *db)
+{
+  if(!db || !db->handle || _transaction_in_progress(db)) return;
+  /* the old connection closes once its last statements are gone */
+  sqlite3 *old_handle = db->handle;
+  db->handle = NULL;
+  sqlite3_close_v2(old_handle);
+  _release_locks(db);
+}
+
+gboolean dt_database_switch(dt_database_t *db, const gchar *library_filename)
+{
+  if(!db || !library_filename || !*library_filename) return FALSE;
+  if(db->handle)
+  {
+    if(!db->lock_acquired) return FALSE;
+    if(!g_strcmp0(db->dbfilename_library, library_filename)) return TRUE;
+    if(_transaction_in_progress(db)) return FALSE;
+  }
+  /* statements that outlive a single query are released by the caller
+   * (dt_view_manager_clear_statements) before switching */
+
+  gchar *old_path = db->handle ? g_strdup(db->dbfilename_library) : NULL;
+  /* dt_database_init takes the locks again, so release ours first */
+  _release_locks(db);
+
+  dt_database_t *fresh = dt_database_init(library_filename, TRUE, TRUE);
+  if(!fresh || !fresh->lock_acquired || !fresh->handle)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[db_switch] cannot open %s%s%s", library_filename,
+             old_path ? ", reopening " : "", old_path ? old_path : "");
+    _discard(fresh);
+    fresh = old_path ? dt_database_init(old_path, TRUE, TRUE) : NULL;
+    if(!fresh || !fresh->lock_acquired || !fresh->handle)
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[db_switch] cannot reopen %s either", old_path ? old_path : "(none)");
+      _discard(fresh);
+      g_free(old_path);
+      return FALSE;
+    }
+  }
+  g_free(old_path);
+
+  /* the old connection closes once its last statements are gone */
+  sqlite3 *old_handle = db->handle;
+  db->handle = NULL;
+  if(old_handle) sqlite3_close_v2(old_handle);
+
+  _adopt(db, fresh);
+  return TRUE;
 }
 
 const gchar *dt_database_get_path(const dt_database_t *db)

@@ -31,6 +31,16 @@ struct dt_database_t *dt_database_init(const char *alternative,
                                        const gboolean has_gui);
 /** closes down database and frees memory */
 void dt_database_destroy(const struct dt_database_t *);
+/** opens another library database on the same dt_database_t and closes the
+ * previous one, keeping the permanent data database attached. returns FALSE
+ * (with the previous library still open) when a transaction is active or
+ * the new library cannot be opened. a library closed with
+ * dt_database_close_library() is opened again this way */
+gboolean dt_database_switch(struct dt_database_t *db, const gchar *library_filename);
+/** closes the open library and releases its locks, keeping dt_database_t
+ * and the attached data database, so that its file can be moved or renamed
+ * while no connection holds it. no-op with a transaction in progress */
+void dt_database_close_library(struct dt_database_t *db);
 /** get handle */
 struct sqlite3 *dt_database_get(const struct dt_database_t *);
 /** Returns database path */

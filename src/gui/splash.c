@@ -101,10 +101,12 @@ void dt_splash_screen_create(const gboolean force)
   // no-op if the splash has already been created; if not, only run if
   // the splash screen is enabled in the config or we are told to
   // create it regardless.
+  // a restart switches the library in place for the user: keep the splash
+  // (and its "initializing" flash) out of the way, unless a message is forced
   if(darktable.splash.start_screen
      || dt_check_gimpmode("file")
      || dt_check_gimpmode("thumb")
-     || (!dt_conf_get_bool("show_splash_screen") && !force))
+     || ((!dt_conf_get_bool("show_splash_screen") || g_getenv("DT_RESTARTED")) && !force))
   {
     return;
   }

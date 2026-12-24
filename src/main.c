@@ -252,6 +252,9 @@ int main(int argc, char *argv[])
     char **restart_argv = darktable.restart_argv;
     darktable.restart_argv = NULL; /* ownership moves to exec; don't free on success */
 
+    // lets the new process know this is a library switch, not a fresh start
+    setenv("DT_RESTARTED", "1", TRUE);
+
     if(g_path_is_absolute(restart_argv[0]))
       execv(restart_argv[0], restart_argv);
     else

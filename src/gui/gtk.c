@@ -31,6 +31,7 @@
 #include "common/l10n.h"
 #include "common/image.h"
 #include "common/pixcake_sync.h"
+#include "common/session.h"
 #include "common/gimp.h"
 #include "gui/guides.h"
 #include "gui/presenter.h"
@@ -1588,6 +1589,19 @@ static gboolean _osx_openfile_callback(GtkosxApplication *OSXapp,
                                        gchar *path,
                                        gpointer user_data)
 {
+  // a session database names the folder to open as the session, it is no
+  // image to import
+  if(path && dt_session_is_db_path(path))
+  {
+    gchar *root = dt_session_root_for_db(path);
+    if(root)
+    {
+      dt_session_set_last(root);
+      dt_session_request_switch(root);
+      g_free(root);
+    }
+    return TRUE;
+  }
   // when multiple files are dropped on the app icon this callback
   // gets called for each file individually so we don't request to
   // open the darkroom here.
@@ -2415,6 +2429,7 @@ void dt_gui_gtk_run(dt_gui_gtk_t *gui)
   {
     g_atomic_int_set(&darktable.gui_running, 1);
     dt_pixcake_sync_start();
+    dt_session_start_pending_import();
     gui->main_loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(gui->main_loop);
     g_main_loop_unref(gui->main_loop);

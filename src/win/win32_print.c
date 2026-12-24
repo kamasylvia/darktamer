@@ -810,6 +810,7 @@ void dt_win_printers_discovery(void (*cb)(dt_printer_info_t *pr, void *user_data
     prtctl->refs = 1; // initial owner: the discovery pipeline
 
     dt_control_job_set_params(job, prtctl, NULL);
+    dt_control_job_set_permanent(job);
     dt_control_add_job(DT_JOB_QUEUE_SYSTEM_BG, job);
 }
 

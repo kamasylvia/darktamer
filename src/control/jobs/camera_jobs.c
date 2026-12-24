@@ -20,6 +20,7 @@
 #include "common/darktable.h"
 #include "common/collection.h"
 #include "common/import_session.h"
+#include "common/session.h"
 #include "common/utility.h"
 #include "common/datetime.h"
 #include "control/conf.h"
@@ -396,6 +397,14 @@ dt_job_t *dt_camera_import_job_create(GList *images,
     dt_import_session_set_time(params->shared.session, time_override);
   const char *jobcode = dt_conf_get_string_const("ui_last/import_jobcode");
   dt_import_session_set_name(params->shared.session, jobcode);
+  // files fetched from a camera always land in the open session, never in
+  // another project below the sessions root
+  gchar *capture = dt_session_capture_dir();
+  if(capture)
+  {
+    dt_import_session_set_path_pattern(params->shared.session, capture);
+    g_free(capture);
+  }
 
   params->fraction = 0;
   params->images = images;

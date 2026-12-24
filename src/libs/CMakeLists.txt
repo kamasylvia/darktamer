@@ -127,6 +127,11 @@ foreach(module ${MODULES})
   target_link_libraries(${module} lib_darktable)
 endforeach(module)
 
+# collect follows the sessions tree with FSEvents
+if(APPLE)
+  target_link_libraries(collect "-framework CoreServices")
+endif()
+
 # Add installation target for each module
 # TODO: Modules are now not only lighttable related and should be placed
 #       in a better matching structure then just in lighttable directory.

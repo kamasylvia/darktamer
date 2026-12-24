@@ -41,6 +41,26 @@
 #include "develop/frame.h"
 #include "views/view.h"
 
+static gboolean _thumb_expose_again(gpointer user_data);
+
+/* the image struct was being written while the thumbnail wanted to read it
+ * (its own thumbnail being generated): try again a bit later */
+static gboolean _thumb_reload_infos_again(gpointer user_data)
+{
+  dt_thumbnail_t *thumb = user_data;
+  if(!thumb) return G_SOURCE_REMOVE;
+  thumb->reload_timeout_id = 0;
+  dt_thumbnail_reload_infos(thumb);
+  if(thumb->w_main && GTK_IS_WIDGET(thumb->w_main)) gtk_widget_queue_draw(thumb->w_main);
+  return G_SOURCE_REMOVE;
+}
+
+static void _thumb_reload_infos_later(dt_thumbnail_t *thumb)
+{
+  if(!thumb || thumb->reload_timeout_id) return;
+  thumb->reload_timeout_id = g_timeout_add(300, _thumb_reload_infos_again, thumb);
+}
+
 static void _thumb_resize_overlays(dt_thumbnail_t *thumb);
 
 static void _set_flag(GtkWidget *w,
@@ -232,8 +252,15 @@ static void _image_get_infos(dt_thumbnail_t *thumb)
   // cached on widget creation
 
   const int old_rating = thumb->rating;
-  const dt_image_t *img = dt_image_cache_get(thumb->imgid, 'r');
-  if(img)
+  const dt_image_t *img = dt_image_cache_tryget(thumb->imgid);
+  if(!img)
+  {
+    // being written right now: the redraw when its thumbnail arrives
+    // brings the overlays up to date
+    if(!thumb->expose_again_timeout_id)
+      thumb->expose_again_timeout_id = g_timeout_add(250, _thumb_expose_again, thumb);
+    return;
+  }
   {
     // we update rating in all cases (to eventually update thumb css)
     thumb->rating = img->flags & DT_IMAGE_REJECTED
@@ -507,7 +534,7 @@ static void _get_dimensions_for_img_to_fit(const dt_thumbnail_t *thumb,
   {
     // let's try with the aspect_ratio store in image structure, even
     // if it's less accurate
-    const dt_image_t *img = dt_image_cache_get(thumb->imgid, 'r');
+    const dt_image_t *img = dt_image_cache_tryget(thumb->imgid);
     if(img)
     {
       ar = img->aspect_ratio;
@@ -548,7 +575,7 @@ static void _get_dimensions_for_zoomed_img(dt_thumbnail_t *thumb,
   // the max zoom, but also to ensure that final_width and height are
   // available.
   const float zoom_100 = dt_thumbnail_get_zoom100(thumb);
-  const dt_image_t *img = dt_image_cache_get(thumb->imgid, 'r');
+  const dt_image_t *img = dt_image_cache_tryget(thumb->imgid);
   if(img)
   {
     if(img->final_width > 0 && img->final_height > 0)
@@ -1684,9 +1711,11 @@ dt_thumbnail_t *dt_thumbnail_new(const int width,
   thumb->overlay_timeout_duration = dt_conf_get_int("plugins/lighttable/overlay_timeout");
   thumb->tooltip = tooltip;
   thumb->expose_again_timeout_id = 0;
+  thumb->reload_timeout_id = 0;
 
   // we read and cache all the infos from dt_image_t that we need
-  const dt_image_t *img = dt_image_cache_get(thumb->imgid, 'r');
+  const dt_image_t *img = dt_image_cache_tryget(thumb->imgid);
+  if(!img) _thumb_reload_infos_later(thumb);
   if(img)
   {
     thumb->filename = g_strdup(img->filename);
@@ -1739,6 +1768,8 @@ void dt_thumbnail_destroy(dt_thumbnail_t *thumb)
     g_source_remove(thumb->overlay_timeout_id);
   if(thumb->expose_again_timeout_id != 0)
     g_source_remove(thumb->expose_again_timeout_id);
+  if(thumb->reload_timeout_id != 0)
+    g_source_remove(thumb->reload_timeout_id);
 
   DT_CONTROL_SIGNAL_DISCONNECT_ALL(thumb, "thumbnail");
   dt_thumbnail_surface_destroy(thumb);
@@ -2382,7 +2413,8 @@ void dt_thumbnail_reload_infos(dt_thumbnail_t *thumb)
 {
   if(!thumb) return;
 
-  const dt_image_t *img = dt_image_cache_get(thumb->imgid, 'r');
+  const dt_image_t *img = dt_image_cache_tryget(thumb->imgid);
+  if(!img) _thumb_reload_infos_later(thumb);
   if(img)
   {
     if(thumb->over != DT_THUMBNAIL_OVERLAYS_NONE)

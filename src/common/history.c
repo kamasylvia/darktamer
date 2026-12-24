@@ -22,6 +22,7 @@
 #include "common/darktable.h"
 #include "common/debug.h"
 #include "common/exif.h"
+#include "common/file_location.h"
 #include "common/history_snapshot.h"
 #include "common/image_cache.h"
 #include "common/mipmap_cache.h"
@@ -35,6 +36,8 @@
 #include "develop/masks.h"
 #include "gui/hist_dialog.h"
 #include "imageio/imageio_common.h"
+
+#include <sqlite3.h>
 
 void dt_history_item_free(gpointer data)
 {
@@ -783,6 +786,11 @@ static gboolean _is_raw(const int flags, const char *filename)
     || gpr;
 }
 
+/* image id the history copied in another library is restored under while
+ * pasting it into the open library */
+#define DT_HISTORY_CLIP_TMP_ID ((dt_imgid_t)0x7ff00000)
+static gboolean _history_clip_src_meta(gchar **maker, gchar **model, gchar **filepath);
+
 // raw multipliers, as white balance stores them, are only valid for the
 // sensor they were set on; on non-raws they are plain RGB gains. Read from
 // the database rather than the image cache: the copied source may have been
@@ -792,6 +800,54 @@ static gboolean _is_raw(const int flags, const char *filename)
 static gboolean _input_specific_copy_allowed(const dt_imgid_t imgid,
                                              const dt_imgid_t dest_imgid)
 {
+  if(imgid == DT_HISTORY_CLIP_TMP_ID)
+  {
+    // the source comes from another library: its camera row is not in this
+    // one, so the camera names kept with the snapshot are compared instead
+    gchar *src_maker = NULL, *src_model = NULL;
+    const gboolean have_src = _history_clip_src_meta(&src_maker, &src_model, NULL);
+    gchar *dest_maker = NULL, *dest_model = NULL;
+    gboolean src_is_raw = FALSE, dest_is_raw = FALSE, have_dest = FALSE;
+    sqlite3_stmt *cstmt = NULL;
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+        "SELECT src.flags, src.filename, dest.flags, dest.filename,"
+        "       (SELECT c.maker FROM main.cameras AS c WHERE c.id = dest.camera_id),"
+        "       (SELECT c.model FROM main.cameras AS c WHERE c.id = dest.camera_id)"
+        " FROM main.images AS src"
+        " JOIN main.images AS dest ON dest.id = ?2"
+        " WHERE src.id = ?1",
+        -1, &cstmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(cstmt, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(cstmt, 2, dest_imgid);
+    if(sqlite3_step(cstmt) == SQLITE_ROW)
+    {
+      src_is_raw = _is_raw(sqlite3_column_int(cstmt, 0),
+                           (const char *)sqlite3_column_text(cstmt, 1));
+      dest_is_raw = _is_raw(sqlite3_column_int(cstmt, 2),
+                            (const char *)sqlite3_column_text(cstmt, 3));
+      dest_maker = g_strdup((const char *)sqlite3_column_text(cstmt, 4));
+      dest_model = g_strdup((const char *)sqlite3_column_text(cstmt, 5));
+      have_dest = TRUE;
+    }
+    sqlite3_finalize(cstmt);
+    gboolean is_allowed = FALSE;
+    if(have_src && have_dest && src_is_raw == dest_is_raw)
+    {
+      if(!src_is_raw)
+        is_allowed = TRUE;
+      else
+        is_allowed = src_maker && *src_maker && src_model && *src_model
+                     && dest_maker && dest_model
+                     && !g_strcmp0(src_maker, dest_maker)
+                     && !g_strcmp0(src_model, dest_model);
+    }
+    g_free(src_maker);
+    g_free(src_model);
+    g_free(dest_maker);
+    g_free(dest_model);
+    return is_allowed;
+  }
+
   sqlite3_stmt *stmt;
   // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
@@ -1196,7 +1252,243 @@ static gboolean _history_copy_and_paste_on_image_overwrite(const dt_imgid_t imgi
   }
 }
 
-gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
+
+/* ---------------------------------------------------------------- history
+ * clipboard across libraries
+ *
+ * a session switch opens another library database, where the image copied
+ * from is not present. the copied image's history rows, shapes, module
+ * order, hashes and its image row are therefore snapshotted into a small
+ * sqlite file in the config folder when copying, and pasted back into the
+ * open library under a temporary image id that exists only for the paste.
+ * the copied history, a merge of it and a selection of its modules are all
+ * read from the database rows, so any of them can be pasted onto an image
+ * of another session.
+ */
+
+static gchar *_history_clip_path(void)
+{
+  char configdir[PATH_MAX] = { 0 };
+  dt_loc_get_user_config_dir(configdir, sizeof(configdir));
+  return g_build_filename(configdir, "history-clipboard.sqlite", NULL);
+}
+
+static void _history_clip_save(const dt_imgid_t imgid)
+{
+  sqlite3 *db = dt_database_get(darktable.db);
+  if(!db || !dt_is_valid_imgid(imgid)) return;
+  gchar *file = _history_clip_path();
+  gchar *sql = sqlite3_mprintf("ATTACH DATABASE %Q AS hclip", file);
+  gint rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+  sqlite3_free(sql);
+  g_free(file);
+  if(rc != SQLITE_OK) return;
+
+  sqlite3_exec(db,
+               "DROP TABLE IF EXISTS hclip.meta;"
+               "DROP TABLE IF EXISTS hclip.images;"
+               "DROP TABLE IF EXISTS hclip.history;"
+               "DROP TABLE IF EXISTS hclip.masks_history;"
+               "DROP TABLE IF EXISTS hclip.module_order;"
+               "DROP TABLE IF EXISTS hclip.history_hash;",
+               NULL, NULL, NULL);
+  char image[PATH_MAX] = { 0 };
+  dt_image_full_path(imgid, image, sizeof(image), NULL);
+  dt_image_path_append_version(imgid, image, sizeof(image));
+  sql = sqlite3_mprintf(
+    "CREATE TABLE hclip.meta AS SELECT i.id AS src, i.history_end AS history_end, %Q AS dbpath,"
+    "  %Q AS filepath,"
+    "  (SELECT c.maker FROM main.cameras AS c WHERE c.id = i.camera_id) AS maker,"
+    "  (SELECT c.model FROM main.cameras AS c WHERE c.id = i.camera_id) AS model"
+    "  FROM main.images AS i WHERE i.id = %d;"
+    "CREATE TABLE hclip.images AS SELECT * FROM main.images WHERE id = %d;"
+    "CREATE TABLE hclip.history AS SELECT * FROM main.history WHERE imgid = %d;"
+    "CREATE TABLE hclip.masks_history AS SELECT * FROM main.masks_history WHERE imgid = %d;"
+    "CREATE TABLE hclip.module_order AS SELECT * FROM main.module_order WHERE imgid = %d;"
+    "CREATE TABLE hclip.history_hash AS SELECT * FROM main.history_hash WHERE imgid = %d;",
+    dt_database_get_path(darktable.db), image,
+    imgid, imgid, imgid, imgid, imgid, imgid);
+  rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+  sqlite3_free(sql);
+  sqlite3_exec(db, "DETACH DATABASE hclip", NULL, NULL, NULL);
+  if(rc != SQLITE_OK)
+    dt_print(DT_DEBUG_ALWAYS, "[history] could not snapshot the copied history of image %d", imgid);
+}
+
+/* the snapshot's source image and library, and the source's history_end */
+static gboolean _history_clip_info(dt_imgid_t *src, gchar **dbpath, int *history_end)
+{
+  gchar *file = _history_clip_path();
+  sqlite3 *cdb = NULL;
+  gboolean ok = FALSE;
+  if(dbpath) *dbpath = NULL;
+  if(sqlite3_open_v2(file, &cdb, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK)
+  {
+    sqlite3_stmt *stmt = NULL;
+    if(sqlite3_prepare_v2(cdb, "SELECT src, dbpath, history_end FROM meta LIMIT 1", -1, &stmt, NULL) == SQLITE_OK)
+    {
+      if(sqlite3_step(stmt) == SQLITE_ROW)
+      {
+        if(src) *src = sqlite3_column_int(stmt, 0);
+        if(dbpath) *dbpath = g_strdup((const gchar *)sqlite3_column_text(stmt, 1));
+        if(history_end) *history_end = sqlite3_column_int(stmt, 2);
+        ok = TRUE;
+      }
+      sqlite3_finalize(stmt);
+    }
+  }
+  if(cdb) sqlite3_close(cdb);
+  g_free(file);
+  return ok;
+}
+
+/* camera names and file path of the image the snapshot was copied from:
+ * that camera row and image id live in the other library, not in the one the
+ * snapshot is pasted into */
+static gboolean _history_clip_src_meta(gchar **maker, gchar **model, gchar **filepath)
+{
+  if(maker) *maker = NULL;
+  if(model) *model = NULL;
+  if(filepath) *filepath = NULL;
+  gchar *file = _history_clip_path();
+  sqlite3 *cdb = NULL;
+  gboolean ok = FALSE;
+  if(sqlite3_open_v2(file, &cdb, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK)
+  {
+    sqlite3_stmt *stmt = NULL;
+    if(sqlite3_prepare_v2(cdb, "SELECT maker, model, filepath FROM meta LIMIT 1", -1, &stmt, NULL) == SQLITE_OK)
+    {
+      if(sqlite3_step(stmt) == SQLITE_ROW)
+      {
+        if(maker) *maker = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
+        if(model) *model = g_strdup((const gchar *)sqlite3_column_text(stmt, 1));
+        if(filepath) *filepath = g_strdup((const gchar *)sqlite3_column_text(stmt, 2));
+        ok = TRUE;
+      }
+      sqlite3_finalize(stmt);
+    }
+  }
+  if(cdb) sqlite3_close(cdb);
+  g_free(file);
+  return ok;
+}
+
+/* copy one snapshot table into the open library under new_id */
+static gboolean _history_clip_table(sqlite3 *db, const gchar *table, const gchar *idcol,
+                                    const dt_imgid_t new_id)
+{
+  GString *cols = g_string_new(NULL);
+  GString *vals = g_string_new(NULL);
+  gchar *pragma = g_strdup_printf("PRAGMA main.table_info(%s)", table);
+  sqlite3_stmt *stmt = NULL;
+  gboolean ok = sqlite3_prepare_v2(db, pragma, -1, &stmt, NULL) == SQLITE_OK;
+  g_free(pragma);
+  if(!ok) return FALSE;
+  int n = 0;
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const gchar *c = (const gchar *)sqlite3_column_text(stmt, 1);
+    if(!c) continue;
+    if(n++) g_string_append_c(cols, ',');
+    g_string_append_printf(cols, "\"%s\"", c);
+    if(n > 1) g_string_append_c(vals, ',');
+    if(!g_strcmp0(c, idcol)) g_string_append(vals, "?1");
+    else g_string_append_printf(vals, "\"%s\"", c);
+  }
+  sqlite3_finalize(stmt);
+
+  gchar *q = g_strdup_printf("INSERT INTO main.\"%s\" (%s) SELECT %s FROM hclip.\"%s\"",
+                             table, cols->str, vals->str, table);
+  ok = sqlite3_prepare_v2(db, q, -1, &stmt, NULL) == SQLITE_OK;
+  if(ok)
+  {
+    sqlite3_bind_int(stmt, 1, new_id);
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+  }
+  else
+    dt_print(DT_DEBUG_ALWAYS, "[history] clipboard insert into %s failed: %s (step rc %d)", table, sqlite3_errmsg(db), ok ? 0 : -1);
+  g_free(q);
+  g_string_free(cols, TRUE);
+  g_string_free(vals, TRUE);
+  return ok;
+}
+
+static gboolean _history_clip_materialize(const int src_history_end, dt_imgid_t *tmp_id)
+{
+  *tmp_id = NO_IMGID;
+  sqlite3 *db = dt_database_get(darktable.db);
+  if(!db) return FALSE;
+  sqlite3_stmt *stmt = NULL;
+  if(sqlite3_prepare_v2(db, "SELECT 1 FROM main.images WHERE id = ?1", -1, &stmt, NULL) != SQLITE_OK) return FALSE;
+  sqlite3_bind_int(stmt, 1, DT_HISTORY_CLIP_TMP_ID);
+  const gboolean taken = sqlite3_step(stmt) == SQLITE_ROW;
+  sqlite3_finalize(stmt);
+  if(taken) return FALSE;
+
+  gchar *file = _history_clip_path();
+  gchar *sql = sqlite3_mprintf("ATTACH DATABASE %Q AS hclip", file);
+  gint rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+  sqlite3_free(sql);
+  g_free(file);
+  if(rc != SQLITE_OK) return FALSE;
+
+  const dt_imgid_t tmp = DT_HISTORY_CLIP_TMP_ID;
+  sqlite3_exec(db, "PRAGMA foreign_keys=OFF", NULL, NULL, NULL);
+  gboolean ok = _history_clip_table(db, "images", "id", tmp)
+                && _history_clip_table(db, "history", "imgid", tmp)
+                && _history_clip_table(db, "masks_history", "imgid", tmp)
+                && _history_clip_table(db, "module_order", "imgid", tmp)
+                && _history_clip_table(db, "history_hash", "imgid", tmp);
+  if(ok)
+  {
+    if(sqlite3_prepare_v2(db, "UPDATE main.images SET history_end = ?1 WHERE id = ?2", -1, &stmt, NULL) == SQLITE_OK)
+    {
+      sqlite3_bind_int(stmt, 1, src_history_end);
+      sqlite3_bind_int(stmt, 2, tmp);
+      sqlite3_step(stmt);
+      sqlite3_finalize(stmt);
+    }
+  }
+  sqlite3_exec(db, "DETACH DATABASE hclip", NULL, NULL, NULL);
+  sqlite3_exec(db, "PRAGMA foreign_keys=ON", NULL, NULL, NULL);
+  if(!ok)
+  {
+    sqlite3_exec(db, "DELETE FROM main.images WHERE id = 2146435072;"
+                     "DELETE FROM main.history WHERE imgid = 2146435072;"
+                     "DELETE FROM main.masks_history WHERE imgid = 2146435072;"
+                     "DELETE FROM main.module_order WHERE imgid = 2146435072;"
+                     "DELETE FROM main.history_hash WHERE imgid = 2146435072;", NULL, NULL, NULL);
+    return FALSE;
+  }
+  *tmp_id = tmp;
+  return TRUE;
+}
+
+static void _history_clip_cleanup(const dt_imgid_t tmp)
+{
+  sqlite3 *db = dt_database_get(darktable.db);
+  if(db)
+  {
+    const char *tabs[][2] = { { "images", "id" }, { "history", "imgid" }, { "masks_history", "imgid" },
+                              { "module_order", "imgid" }, { "history_hash", "imgid" } };
+    for(guint i = 0; i < G_N_ELEMENTS(tabs); i++)
+    {
+      gchar *q = g_strdup_printf("DELETE FROM main.\"%s\" WHERE \"%s\" = ?1", tabs[i][0], tabs[i][1]);
+      sqlite3_stmt *stmt = NULL;
+      if(sqlite3_prepare_v2(db, q, -1, &stmt, NULL) == SQLITE_OK)
+      {
+        sqlite3_bind_int(stmt, 1, tmp);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+      }
+      g_free(q);
+    }
+  }
+  dt_image_cache_remove(tmp);
+}
+
+gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t src_id,
                                             const dt_imgid_t dest_imgid,
                                             const gboolean merge,
                                             GList *ops,
@@ -1204,14 +1496,41 @@ gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
                                             const gboolean copy_full,
                                             const gboolean sync)
 {
-  if(imgid == dest_imgid) return FALSE; // not pasted
-
-  if(!dt_is_valid_imgid(imgid))
+  dt_imgid_t imgid = src_id;
+  dt_imgid_t clip_tmp = NO_IMGID;
+  if(!dt_is_valid_imgid(src_id))
   {
     dt_control_log(_("you need to copy history from an"
                      " image before you paste it onto another"));
     return FALSE; // not pasted
   }
+
+  /* is the clipboard a snapshot from another library? then the source image
+   * lives in that library, not in the one open now. it is restored under a
+   * temporary image id here, which serves a whole paste, a merge and a
+   * pasted selection alike: all of them read the source history from the
+   * database rows, none of them needs the source image file */
+  {
+    dt_imgid_t csrc = NO_IMGID;
+    gchar *cdb = NULL;
+    int chend = 0;
+    if(_history_clip_info(&csrc, &cdb, &chend) && csrc == src_id && cdb
+       && g_strcmp0(cdb, dt_database_get_path(darktable.db)) != 0)
+    {
+      if(!_history_clip_materialize(chend, &clip_tmp))
+      {
+        dt_control_log(_("the history copied in the other session could not be restored"));
+        g_free(cdb);
+        clip_tmp = NO_IMGID;
+        return FALSE;
+      }
+      imgid = clip_tmp;
+    }
+    g_free(cdb);
+  }
+  // an id from the other library is no image of this one: equal numbers
+  // there say nothing about pasting onto itself
+  if(clip_tmp == NO_IMGID && src_id == dest_imgid) return FALSE; // not pasted
 
   dt_lock_image_pair(imgid, dest_imgid);
 
@@ -1251,7 +1570,25 @@ gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
 
   // params travel verbatim, so raster entries they reference must too;
   // a failure is reported, not unwound: the masks just render empty
-  if(!dt_dtdata_merge(imgid, dest_imgid))
+  gboolean dtdata_ok = TRUE;
+  if(clip_tmp == NO_IMGID)
+    dtdata_ok = dt_dtdata_merge(imgid, dest_imgid);
+  else
+  {
+    // the source image is in another library: its path was kept with the
+    // snapshot, so its .dtdata sidecar can be merged by path
+    gchar *src_file = NULL;
+    if(_history_clip_src_meta(NULL, NULL, &src_file) && src_file && *src_file)
+    {
+      char src_dtdata[PATH_MAX] = { 0 }, dst_dtdata[PATH_MAX] = { 0 };
+      dt_dtdata_path_for_image(src_file, src_dtdata, sizeof(src_dtdata));
+      dt_dtdata_path(dest_imgid, dst_dtdata, sizeof(dst_dtdata));
+      if(src_dtdata[0] && dst_dtdata[0])
+        dtdata_ok = dt_dtdata_file_merge(src_dtdata, dst_dtdata);
+    }
+    g_free(src_file);
+  }
+  if(!dtdata_ok)
   {
     dt_print(DT_DEBUG_ALWAYS, "[dt_history_copy_and_paste_on_image] raster masks of image %d"
              " could not be copied to image %d", imgid, dest_imgid);
@@ -1306,6 +1643,9 @@ gboolean dt_history_copy_and_paste_on_image(const dt_imgid_t imgid,
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_MIPMAP_UPDATED, dest_imgid);
 
   dt_unlock_image_pair(imgid, dest_imgid);
+
+  if(clip_tmp != NO_IMGID)
+    _history_clip_cleanup(clip_tmp);
 
   return !ret_val;
 }
@@ -2268,6 +2608,9 @@ gboolean dt_history_copy(const dt_imgid_t imgid)
   // check if images is currently loaded in darkroom
   if(dt_dev_is_current_image(darktable.develop, imgid))
     dt_dev_write_history(darktable.develop);
+
+  // keep a portable snapshot so the history can be pasted in another session
+  _history_clip_save(imgid);
 
   return TRUE;
 }

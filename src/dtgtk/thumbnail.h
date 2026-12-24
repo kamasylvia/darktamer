@@ -150,6 +150,7 @@ typedef struct
   gboolean tooltip;             // should we show the tooltip ?
 
   guint expose_again_timeout_id;  // source id of the expose_again timeout
+  guint reload_timeout_id;      // source id of the delayed reload of the image infos
 
   // specific for culling and preview
   gboolean zoomable;   // can we zoom in/out the thumbnail (used for culling/preview)

@@ -113,7 +113,7 @@ darktable --mcp --mcp-socket PATH   # custom socket (default below)
 ```
 
 `--mcp` sets the `plugins/mcp/gui_server` conf key, so the preference dialog
-(preferences → **AI** → agent server (MCP)) can enable it permanently instead —
+(preferences → **MCP** → agent server (MCP)) can enable it permanently instead —
 toggling that preference starts and stops the server immediately, no restart
 needed. The server
 listens on a unix socket at `$XDG_RUNTIME_DIR/darktable-mcp.sock` (tmpdir

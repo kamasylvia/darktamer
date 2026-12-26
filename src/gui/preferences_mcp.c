@@ -133,5 +133,5 @@ void init_tab_mcp(GtkWidget *dialog, GtkWidget *stack)
   gtk_grid_attach(GTK_GRID(grid), hint, 0, line++, 2, 1);
 
   gtk_widget_show_all(scroll);
-  gtk_stack_add_titled(GTK_STACK(stack), scroll, "AI", _("AI"));
+  gtk_stack_add_titled(GTK_STACK(stack), scroll, "mcp", _("MCP"));
 }

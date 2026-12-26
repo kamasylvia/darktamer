@@ -23,6 +23,10 @@ add_cmocka_test(test_borders_zoom
 if(APPLE)
     target_link_libraries(test_borders_zoom PRIVATE "-framework CoreText -framework CoreFoundation")
 endif()
+# the test includes borders.c itself, so the Rust framing core it calls has to
+# be linked here too (the module gets it from src/iop/CMakeLists.txt)
+add_dependencies(test_borders_zoom framing_ffi_build)
+target_link_libraries(test_borders_zoom PRIVATE "${YIYIN_FRAMING_LIB}" iconv)
 
 add_cmocka_test(test_colorin_rgb
                 SOURCES test_colorin_rgb.c

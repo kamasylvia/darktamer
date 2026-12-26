@@ -144,6 +144,48 @@ add_iop(borders "borders.c")
 if(APPLE)
   target_link_libraries(borders "-framework CoreText -framework CoreFoundation")
 endif()
+
+# the blur frame is painted by yiyin's framing-core (Rust); framing-ffi is its C ABI
+set(YIYIN_FRAMING_DIR "${CMAKE_SOURCE_DIR}/../yiyin" CACHE PATH "yiyin workspace holding crates/framing-ffi")
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin" REQUIRED)
+if(NOT EXISTS "${YIYIN_FRAMING_DIR}/crates/framing-ffi/Cargo.toml")
+  message(FATAL_ERROR "yiyin framing-ffi not found under ${YIYIN_FRAMING_DIR}; set -DYIYIN_FRAMING_DIR=<yiyin checkout>")
+endif()
+# ask cargo where its target directory is: a cargo config may redirect it
+execute_process(
+  COMMAND "${CARGO_EXECUTABLE}" metadata --no-deps --format-version 1 --offline
+  WORKING_DIRECTORY "${YIYIN_FRAMING_DIR}"
+  OUTPUT_VARIABLE _yiyin_meta
+  RESULT_VARIABLE _yiyin_meta_rc
+  OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT _yiyin_meta_rc EQUAL 0)
+  message(FATAL_ERROR "cargo metadata failed in ${YIYIN_FRAMING_DIR}")
+endif()
+string(JSON YIYIN_CARGO_TARGET_DIR ERROR_VARIABLE _yiyin_json_err GET "${_yiyin_meta}" target_directory)
+if(_yiyin_json_err)
+  message(FATAL_ERROR "cannot read target_directory from cargo metadata: ${_yiyin_json_err}")
+endif()
+# cache-internal so the iop unit tests, which include borders.c directly, can
+# resolve the same static library from their own directory scope
+set(YIYIN_FRAMING_LIB "${YIYIN_CARGO_TARGET_DIR}/release/libframing_ffi.a" CACHE INTERNAL "yiyin framing-ffi static library")
+file(GLOB_RECURSE YIYIN_FRAMING_SOURCES CONFIGURE_DEPENDS
+  "${YIYIN_FRAMING_DIR}/crates/framing-ffi/Cargo.toml"
+  "${YIYIN_FRAMING_DIR}/crates/framing-ffi/src/*.rs"
+  "${YIYIN_FRAMING_DIR}/crates/framing-core/Cargo.toml"
+  "${YIYIN_FRAMING_DIR}/crates/framing-core/src/*.rs"
+  "${YIYIN_FRAMING_DIR}/Cargo.toml"
+  "${YIYIN_FRAMING_DIR}/Cargo.lock")
+add_custom_command(
+  OUTPUT "${YIYIN_FRAMING_LIB}"
+  COMMAND "${CARGO_EXECUTABLE}" build --release --offline -p framing-ffi -j2
+  WORKING_DIRECTORY "${YIYIN_FRAMING_DIR}"
+  DEPENDS ${YIYIN_FRAMING_SOURCES}
+  COMMENT "Building yiyin framing-core (Rust, framing-ffi)"
+  VERBATIM)
+add_custom_target(framing_ffi_build DEPENDS "${YIYIN_FRAMING_LIB}")
+add_dependencies(borders framing_ffi_build)
+# native-static-libs reported by rustc for the staticlib on macOS
+target_link_libraries(borders "${YIYIN_FRAMING_LIB}" iconv)
 add_iop(nlmeans "nlmeans.c")
 add_iop(colorcontrast "colorcontrast.c")
 add_iop(levels "levels.c")

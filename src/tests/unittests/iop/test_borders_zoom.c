@@ -62,14 +62,14 @@ static void _test_zoomed_viewport_covers_picture(void **state)
   d.color[0] = 0.8f; d.color[1] = 0.1f; d.color[2] = 0.1f;
   piece.data = &d;
 
-  _framing_layout_t L;
-  _framing_layout(&L, piece.buf_in.width, piece.buf_in.height, &d, NULL, NULL, 0);
+  _framing_geom_t G;
+  assert_true(_framing_geometry(&G, &d, piece.buf_in.width, piece.buf_in.height, &piece.pipe->image));
 
   // the viewport: the canvas's right half, so roi_in is the picture's right
   // window and any window-sized geometry shifts the clip left
-  const int vw = L.canvas_w / 2;
-  dt_iop_roi_t roi_out = { .x = L.canvas_w - vw, .y = 0,
-                           .width = vw, .height = L.canvas_h, .scale = 1.0f };
+  const int vw = G.canvas_w / 2;
+  dt_iop_roi_t roi_out = { .x = G.canvas_w - vw, .y = 0,
+                           .width = vw, .height = G.canvas_h, .scale = 1.0f };
   dt_iop_roi_t roi_in = { 0 };
   modify_roi_in(NULL, &piece, &roi_out, &roi_in);
   assert_true(roi_in.width > 0 && roi_in.width < piece.buf_in.width);
@@ -91,16 +91,20 @@ static void _test_zoomed_viewport_covers_picture(void **state)
 
   // every plane pixel inside the picture rect (away from the antialiased
   // rim) must be the picture color, not the solid backdrop
-  const int pic_x = (int)roundf((float)L.main_left) - roi_out.x;
-  const int pic_y = (int)roundf((float)L.main_top) - roi_out.y;
-  const int radius = (int)ceilf((float)L.radius) + 2;
+  const int pic_x = G.main_left - roi_out.x;
+  const int pic_y = G.main_top - roi_out.y;
+  // margins on the canvas are symmetric; the core maps the picture to them
+  const int pic_w = G.canvas_w - 2 * G.main_left;
+  const int pic_h = G.canvas_h - 2 * G.main_top;
+  assert_true(pic_w > 0 && pic_h > 0);
+  const int radius = (int)ceilf((float)pic_h * (float)d.corner_radius / 100.0f) + 2;
   int checked = 0;
   for(int j = 0; j < roi_out.height; j++)
     for(int i = 0; i < roi_out.width; i++)
     {
       const int su = i - pic_x, sv = j - pic_y;
       if(su < radius || sv < radius
-         || su >= piece.buf_in.width - radius || sv >= piece.buf_in.height - radius)
+         || su >= pic_w - radius || sv >= pic_h - radius)
         continue;
       // only where the window actually carries pixels
       const int bx = su - roi_in.x, by = sv - roi_in.y;

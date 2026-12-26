@@ -36,6 +36,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
+#include "iop/framing_ffi.h"
 
 #include <gdk/gdkkeysyms.h>
 #include <gtk/gtk.h>
@@ -584,10 +585,8 @@ int legacy_params(dt_iop_module_t *self,
 typedef struct dt_iop_borders_global_data_t
 {
   int kernel_borders_fill;
-  // blur/film render legs (framing.cl, program 200)
-  int kernel_framing_composite;
-  int kernel_framing_shadow_sdf;
-  int kernel_framing_downsample;
+  // the film strip leg is still kernels (framing.cl, program 200); the blur
+  // leg is painted on the CPU by the yiyin framing core
   int kernel_framing_film_composite;
   int kernel_framing_text_over;
 } dt_iop_borders_global_data_t;
@@ -603,20 +602,6 @@ typedef struct _framing_text_row_t
   int w, h;        // bitmap dims
 } _framing_text_row_t;
 
-// the joint layout, one computation per run. Pixel values are integers in
-// the canvas frame (top-left origin, y down); float64 intermediates folded
-// in exactly as yiyin does.
-typedef struct _framing_layout_t
-{
-  int canvas_w, canvas_h;  // backdrop canvas dims
-  int main_left, main_top; // picture origin on the canvas
-  int content_h, content_top;
-  double radius;      // corner radius in canvas px (0 = square)
-  double shadow_blur; // shadow width in canvas px (CSS shadowBlur unit, a
-                      // Gaussian sigma is half of it)
-  double text_bottom; // the bottom text slot in canvas px
-} _framing_layout_t;
-
 // the film strip geometry (fixed hole proportions, yiyin-free)
 typedef struct _framing_film_geom_t
 {
@@ -629,16 +614,6 @@ typedef struct _framing_film_geom_t
   double hole[3];      // hole fill (light-box shine), linear
 } _framing_film_geom_t;
 
-// brightness tiers for the adaptive dim overlay (0-255 encoded scale);
-// below thresholds map to the gray level used as the overlay color
-static const float _framing_tiers[][2] =
-{
-  { 15.0f, 180.0f },
-  { 20.0f, 158.0f },
-  { 40.0f, 128.0f },
-  { INFINITY, 0.0f },
-};
-
 // sRGB EOTF (IEC 61966-2-1), the probe/tier mapping lives in the encoded
 // domain and comes back as a linear overlay color
 static inline float _framing_srgb_decode(const float c)
@@ -649,32 +624,6 @@ static inline float _framing_srgb_decode(const float c)
 static inline float _framing_srgb_encode(const float c)
 {
   return c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
-}
-
-// signed distance to a rounded rectangle; the arcTo rounded rectangle is
-// this SDF's boundary
-static inline float _framing_sd_rounded_rect(const float px, const float py,
-                                           const float cx, const float cy,
-                                           const float hx, const float hy,
-                                           const float radius)
-{
-  const float qx = fabsf(px - cx) - hx + radius;
-  const float qy = fabsf(py - cy) - hy + radius;
-  const float ox = qx > 0.0f ? qx : 0.0f;
-  const float oy = qy > 0.0f ? qy : 0.0f;
-  const float inside = fminf(fmaxf(qx, qy), 0.0f);
-  return sqrtf(ox * ox + oy * oy) + inside - radius;
-}
-
-// inside coverage with a 1px antialias band
-static inline float _framing_rect_coverage(const float px, const float py,
-                                         const float cx, const float cy,
-                                         const float hx, const float hy,
-                                         const float radius)
-{
-  const float sd = _framing_sd_rounded_rect(px, py, cx, cy, hx, hy, radius);
-  const float t = CLAMP((sd + 0.5f), 0.0f, 1.0f);
-  return 1.0f - t * t * (3.0f - 2.0f * t); // smoothstep(-0.5, 0.5, sd)
 }
 
 // the enabled-neutral seed: rate 100, no margins, no aspect/landscape, no
@@ -690,146 +639,6 @@ static gboolean _framing_is_identity(const dt_iop_borders_data_t *d)
     && d->corner_radius <= 0.0f
     && d->shadow <= 0.0f
     && !d->text_show;
-}
-
-// steps 1-2 pass 1: the font-sizing canvas (yiyin clacBgImgSize() default
-// height -- row-height independent, which is why fonts can be sized before
-// the rows are known)
-static void _framing_pass1_canvas(const int img_w, const int img_h,
-                                const dt_iop_borders_data_t *d, int *pw, int *ph)
-{
-  const double w = img_w, h = img_h;
-  double reset_w = w, reset_h = h;
-  if(d->aspect_w > 0 && d->aspect_h > 0)
-  {
-    const double rate = (double)d->aspect_w / (double)d->aspect_h;
-    if(w >= h)
-      reset_h = round(reset_w / rate);
-    else
-      reset_w = round(reset_h * rate);
-  }
-  else if(d->landscape_output && reset_w < reset_h)
-  {
-    const double t = reset_w;
-    reset_w = reset_h;
-    reset_h = t;
-  }
-  const double wh_rate = reset_w / reset_h;
-  const double main_rate = d->main_image_width_rate / 100.0;
-  double bg_h = h;
-  double bg_w = ceil(bg_h * wh_rate);
-  if(w / bg_w > main_rate)
-  {
-    bg_w = ceil(w / main_rate);
-    bg_h = ceil(bg_w / wh_rate);
-  }
-  *pw = (int)bg_w;
-  *ph = (int)bg_h;
-}
-
-// yiyin-style layout. rows_w/rows_h = the measured text-row dims in canvas
-// px (top-most row first, yiyin template list order); zero rows when the
-// info rows are off. rows_w drives the canvas width: a text row wider than
-// the picture grows the frame rather than being clipped. The film strip
-// layout never goes through here.
-static void _framing_layout(_framing_layout_t *L,
-                          const int img_w, const int img_h,
-                          const dt_iop_borders_data_t *d,
-                          const int *const rows_w, const int *const rows_h,
-                          const int n_rows)
-{
-  const double w = img_w, h = img_h;
-  int max_row_w = 0;
-  for(int r = 0; r < n_rows; r++)
-    if(rows_w[r] > max_row_w) max_row_w = rows_w[r];
-
-  // step 1: the aspect/landscape reset
-  double reset_w = w, reset_h = h;
-  if(d->aspect_w > 0 && d->aspect_h > 0)
-  {
-    const double rate = (double)d->aspect_w / (double)d->aspect_h;
-    if(w >= h)
-      reset_h = round(reset_w / rate);
-    else
-      reset_w = round(reset_h * rate);
-  }
-  else if(d->landscape_output && reset_w < reset_h)
-  {
-    const double t = reset_w;
-    reset_w = reset_h;
-    reset_h = t;
-  }
-  const double wh_rate = reset_w / reset_h;
-
-  // step 2/4: canvas size, content-height driven, width grows when the
-  // picture exceeds the width rate (called twice in yiyin; pass 1 sizes
-  // with the picture height, pass 2 with the final content height)
-  const double main_rate = d->main_image_width_rate / 100.0;
-  double bg_h = h;                    // pass 1: content height = image height
-  double bg_w = ceil(bg_h * wh_rate);
-  if(w / bg_w > main_rate)
-  {
-    bg_w = ceil(w / main_rate);
-    bg_h = ceil(bg_w / wh_rate);
-  }
-
-  // step 3: content height (margins >= shadow; text rows consume 3/4 of
-  // the offset plus the bottom slot)
-  const double bg_height = bg_h;
-  const double top_offset = bg_height * (d->mini_top_bottom_margin / 100.0);
-  double content_top = ceil(top_offset);
-  double main_img_offset = content_top * 2.0;
-  if(d->shadow > 0.0f)
-  {
-    const double shadow_height = ceil(h * (d->shadow / 100.0));
-    if(shadow_height > content_top) content_top = shadow_height;
-    main_img_offset = content_top * 2.0;
-  }
-  const double text_bottom_px = bg_height * d->text_bottom_offset;
-  double text_h = 0.0;
-  for(int r = 0; r < n_rows; r++) text_h += (double)rows_h[r];
-  if(n_rows > 0)
-  {
-    // yiyin :526-529 -- JS float math kept verbatim
-    main_img_offset = main_img_offset * 3.0 / 4.0;
-    main_img_offset += text_bottom_px;
-  }
-  const double content_h = ceil(text_h + h + main_img_offset);
-
-  // pass 2: the final canvas
-  bg_h = content_h;
-  bg_w = ceil(bg_h * wh_rate);
-  if(w / bg_w > main_rate)
-  {
-    bg_w = ceil(w / main_rate);
-    bg_h = ceil(bg_w / wh_rate);
-  }
-
-  // the text rows may be wider than the picture: widen the canvas (and
-  // re-derive the height from the same aspect) so nothing is clipped
-  if(max_row_w > bg_w)
-  {
-    bg_w = (double)max_row_w;
-    bg_h = ceil(bg_w / wh_rate);
-  }
-
-  // step 5: the picture centered on the final canvas
-  const int main_left = (int)round((bg_w - w) / 2.0);
-  const int main_top = (int)content_top + (int)round((bg_h - content_h) / 2.0);
-
-  // step 6: corner radius / shadow blur, ceil(main height) BEFORE the
-  // percent multiply
-  const double main_h_ceiled = ceil(h);
-  L->radius = d->corner_radius > 0.0f ? main_h_ceiled * (d->corner_radius / 100.0) : 0.0;
-  L->shadow_blur = d->shadow > 0.0f ? main_h_ceiled * (d->shadow / 100.0) : 0.0;
-
-  L->canvas_w = (int)bg_w;
-  L->canvas_h = (int)bg_h;
-  L->main_left = main_left;
-  L->main_top = main_top;
-  L->content_h = (int)content_h;
-  L->content_top = (int)content_top;
-  L->text_bottom = text_bottom_px;
 }
 
 // the film strip geometry: picture 1:1 between two black bands with a
@@ -969,6 +778,269 @@ static char *_framing_expand_pattern(const char *pattern, const dt_image_t *img)
 // cairo/pixman refuse image surfaces past their dimension limits, and the
 // failure path hands back an error surface whose data pointer is NULL.
 // Nothing here may exceed it, however long the pattern text gets.
+// ── the blur frame is painted by the yiyin framing core (Rust, framing-core) ──
+// through the C ABI in iop/framing_ffi.h. this file keeps the module
+// parameters, the EXIF pattern expansion and the float pipe buffers; layout,
+// fonts, text raster, blurred backdrop, dim tiers, shadow and compositing all
+// come from the core, so darktamer and lap-rune share one blur frame.
+
+typedef struct _framing_geom_t
+{
+  int canvas_w, canvas_h;  // full canvas, scale 1
+  int main_left, main_top; // picture origin on the canvas, scale 1
+} _framing_geom_t;
+
+typedef struct _framing_ffi_args_t
+{
+  framing_ffi_params_t p;
+  char *expanded[FRAMING_FFI_MAX_ROWS];
+} _framing_ffi_args_t;
+
+static void _framing_ffi_args_free(_framing_ffi_args_t *a)
+{
+  for(int r = 0; r < FRAMING_FFI_MAX_ROWS; r++)
+  {
+    g_free(a->expanded[r]);
+    a->expanded[r] = NULL;
+  }
+}
+
+// fill the core parameters from the module params. the info rows keep the
+// legacy rules: only with the blurred picture backdrop, each row an EXIF
+// pattern expanded by the same token rules as before
+static void _framing_ffi_args_init(_framing_ffi_args_t *a,
+                                   const dt_iop_borders_data_t *d,
+                                   const int full_w, const int full_h,
+                                   const dt_image_t *img)
+{
+  memset(a, 0, sizeof(*a));
+  framing_ffi_params_t *p = &a->p;
+  p->full_width = full_w;
+  p->full_height = full_h;
+  p->main_image_width_rate = d->main_image_width_rate;
+  p->mini_top_bottom_margin = d->mini_top_bottom_margin;
+  p->aspect_w = d->aspect_w;
+  p->aspect_h = d->aspect_h;
+  p->landscape_output = d->landscape_output ? 1 : 0;
+  p->corner_radius = d->corner_radius;
+  p->shadow = d->shadow;
+  p->text_bottom_offset = d->text_bottom_offset;
+  p->blur_amount = d->blur_amount;
+  p->backdrop = d->backdrop == DT_IOP_BORDERS_BACKDROP_BLUR ? 1 : 0;
+  p->adaptive_backdrop = d->adaptive_backdrop ? 1 : 0;
+  p->solid_color[0] = d->color[0];
+  p->solid_color[1] = d->color[1];
+  p->solid_color[2] = d->color[2];
+  p->text_font = d->text_font;
+  p->text_opacity = d->text_opacity;
+  if(d->text_show && d->backdrop == DT_IOP_BORDERS_BACKDROP_BLUR && img)
+  {
+    p->text_rows = CLAMP(d->text_rows, 0, FRAMING_FFI_MAX_ROWS);
+    const char *pattern[FRAMING_FFI_MAX_ROWS] = { d->text_model, d->text_lens, d->text_params };
+    const float size[FRAMING_FFI_MAX_ROWS] = { d->text_size1, d->text_size2, d->text_size3 };
+    for(int r = 0; r < p->text_rows; r++)
+    {
+      a->expanded[r] = _framing_expand_pattern(pattern[r], img);
+      p->rows[r].text = a->expanded[r];
+      p->rows[r].size_percent = size[r];
+    }
+  }
+}
+
+// the layout the ROI planner, distortion mapping and render all agree on
+static gboolean _framing_geometry(_framing_geom_t *G, const dt_iop_borders_data_t *d,
+                                  const int full_w, const int full_h, const dt_image_t *img)
+{
+  if(_framing_is_identity(d))
+  {
+    G->canvas_w = full_w;
+    G->canvas_h = full_h;
+    G->main_left = 0;
+    G->main_top = 0;
+    return TRUE;
+  }
+  _framing_ffi_args_t a;
+  _framing_ffi_args_init(&a, d, full_w, full_h, img);
+  framing_ffi_layout_t out;
+  const int rc = framing_ffi_layout(&a.p, &out);
+  _framing_ffi_args_free(&a);
+  if(rc != 0)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[borders] yiyin framing layout failed: %s\n",
+             framing_ffi_last_error());
+    G->canvas_w = full_w;
+    G->canvas_h = full_h;
+    G->main_left = 0;
+    G->main_top = 0;
+    return FALSE;
+  }
+  G->canvas_w = out.canvas_width;
+  G->canvas_h = out.canvas_height;
+  G->main_left = out.main_left;
+  G->main_top = out.main_top;
+  return TRUE;
+}
+
+// the blur-mode render leg: the core paints the requested canvas window
+// (backdrop, dim tiers, shadow, rounded picture, info rows) into an sRGB
+// RGB8 buffer; this function only converts the linear float pipe pixels to
+// and from the core and puts the full-precision picture back under its
+// coverage, so the photo keeps its 16-bit precision on export
+static void _framing_render_blur(dt_iop_module_t *self,
+                               dt_dev_pixelpipe_iop_t *piece,
+                               const void *const ivoid,
+                               void *const ovoid,
+                               const dt_iop_roi_t *const roi_in,
+                               const dt_iop_roi_t *const roi_out,
+                               const dt_iop_borders_data_t *d)
+{
+  const float *const in = (const float *const)ivoid;
+  float *const out = (float *const)ovoid;
+  const int cw = roi_out->width, ch = roi_out->height;
+  const int iw = roi_in->width, ih = roi_in->height;
+
+  _framing_ffi_args_t a;
+  _framing_ffi_args_init(&a, d, piece->buf_in.width, piece->buf_in.height,
+                         &piece->pipe->image);
+
+  uint8_t *rgb_in = g_try_malloc_n((gsize)iw * (gsize)ih, 3);
+  if(rgb_in)
+  {
+    DT_OMP_FOR()
+    for(int y = 0; y < ih; y++)
+    {
+      const float *src = in + (size_t)y * iw * 4;
+      uint8_t *dst = rgb_in + (size_t)y * iw * 3;
+      for(int x = 0; x < iw; x++)
+      {
+        dst[0] = (uint8_t)(_framing_srgb_encode(CLAMP(src[0], 0.0f, 1.0f)) * 255.0f + 0.5f);
+        dst[1] = (uint8_t)(_framing_srgb_encode(CLAMP(src[1], 0.0f, 1.0f)) * 255.0f + 0.5f);
+        dst[2] = (uint8_t)(_framing_srgb_encode(CLAMP(src[2], 0.0f, 1.0f)) * 255.0f + 0.5f);
+        src += 4;
+        dst += 3;
+      }
+    }
+  }
+
+  framing_ffi_image_t img;
+  memset(&img, 0, sizeof(img));
+  const int rc = rgb_in ? framing_ffi_render(&a.p, rgb_in, iw, ih, roi_in->x, roi_in->y,
+                                             (double)roi_out->scale,
+                                             roi_out->x, roi_out->y, cw, ch, &img)
+                        : -1;
+  g_free(rgb_in);
+  _framing_ffi_args_free(&a);
+
+  if(rc != 0 || img.width != cw || img.height != ch || !img.rgb || !img.coverage)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[borders] yiyin framing render failed: %s\n",
+             rc != 0 ? framing_ffi_last_error() : "unexpected output size");
+    framing_ffi_image_free(&img);
+    dt_iop_copy_image_roi(out, in, 4, roi_in, roi_out);
+    return;
+  }
+
+  const int pic_x = img.main_left - roi_out->x;
+  const int pic_y = img.main_top - roi_out->y;
+  // sRGB decode of an 8-bit sample only has 256 possible inputs: a table
+  // replaces three powf per pixel; the table is built in the same float math
+  float lut[256];
+  for(int v = 0; v < 256; v++) lut[v] = _framing_srgb_decode((float)v / 255.0f);
+  // away from the rounded top and bottom, coverage is exactly 255 across the
+  // picture width: those rows copy the full-precision input in one memcpy
+  const int radius_px =
+    (int)ceilf((float)img.picture_height * d->corner_radius / 100.0f) + 2;
+  const int pic_h = (int)img.picture_height;
+  DT_OMP_FOR()
+  for(int j = 0; j < ch; j++)
+  {
+    float *const o_row = out + (size_t)j * cw * 4;
+    const uint8_t *const s_row = img.rgb + (size_t)j * cw * 3;
+    const uint8_t *const cov_row = img.coverage + (size_t)j * cw;
+    const int py = j - pic_y;
+    const int by = py - roi_in->y;
+    const gboolean row_in = py >= 0 && py < pic_h && by >= 0 && by < ih;
+    int x0 = pic_x;
+    int x1 = pic_x + (int)img.picture_width;
+    if(x0 < 0) x0 = 0;
+    if(x0 > cw) x0 = cw;
+    if(x1 > cw) x1 = cw;
+    if(x1 < x0) x1 = x0;
+    int in0 = pic_x + roi_in->x;
+    int in1 = in0 + iw;
+    if(in0 < x0) in0 = x0;
+    if(in1 > x1) in1 = x1;
+    int copy0 = x0, copy1 = x0;
+    if(row_in && in1 - in0 > 4 && py >= radius_px && py < pic_h - radius_px)
+    {
+      copy0 = in0 + 2;
+      copy1 = in1 - 2;
+      if(copy0 < x0) copy0 = x0;
+      if(copy1 > x1) copy1 = x1;
+      if(copy1 <= copy0) copy0 = copy1 = x0;
+    }
+    for(int i = 0; i < x0; i++)
+    {
+      float *const o = o_row + (size_t)i * 4;
+      o[0] = lut[s_row[i * 3]];
+      o[1] = lut[s_row[i * 3 + 1]];
+      o[2] = lut[s_row[i * 3 + 2]];
+      o[3] = 1.0f;
+    }
+    for(int i = x0; i < copy0; i++)
+    {
+      const uint8_t cv = cov_row[i];
+      const int bx = i - pic_x - roi_in->x;
+      float *const o = o_row + (size_t)i * 4;
+      o[0] = lut[s_row[i * 3]];
+      o[1] = lut[s_row[i * 3 + 1]];
+      o[2] = lut[s_row[i * 3 + 2]];
+      if(cv > 0 && row_in && bx >= 0 && bx < iw)
+      {
+        const float cover = (float)cv / 255.0f;
+        const float *const m = in + ((size_t)by * iw + bx) * 4;
+        o[0] += (m[0] - o[0]) * cover;
+        o[1] += (m[1] - o[1]) * cover;
+        o[2] += (m[2] - o[2]) * cover;
+      }
+      o[3] = 1.0f;
+    }
+    if(copy1 > copy0)
+    {
+      const int bx = copy0 - pic_x - roi_in->x;
+      const float *const m = in + ((size_t)by * iw + bx) * 4;
+      memcpy(o_row + (size_t)copy0 * 4, m, sizeof(float) * 4 * (size_t)(copy1 - copy0));
+    }
+    for(int i = copy1; i < x1; i++)
+    {
+      const uint8_t cv = cov_row[i];
+      const int bx = i - pic_x - roi_in->x;
+      float *const o = o_row + (size_t)i * 4;
+      o[0] = lut[s_row[i * 3]];
+      o[1] = lut[s_row[i * 3 + 1]];
+      o[2] = lut[s_row[i * 3 + 2]];
+      if(cv > 0 && row_in && bx >= 0 && bx < iw)
+      {
+        const float cover = (float)cv / 255.0f;
+        const float *const m = in + ((size_t)by * iw + bx) * 4;
+        o[0] += (m[0] - o[0]) * cover;
+        o[1] += (m[1] - o[1]) * cover;
+        o[2] += (m[2] - o[2]) * cover;
+      }
+      o[3] = 1.0f;
+    }
+    for(int i = x1; i < cw; i++)
+    {
+      float *const o = o_row + (size_t)i * 4;
+      o[0] = lut[s_row[i * 3]];
+      o[1] = lut[s_row[i * 3 + 1]];
+      o[2] = lut[s_row[i * 3 + 2]];
+      o[3] = 1.0f;
+    }
+  }
+  framing_ffi_image_free(&img);
+}
+
 #define FRAMING_TEXT_MAX_DIM 16000
 
 // a generic family ("Sans", "Sans Bold", "Serif", "Monospace") is Pango's own
@@ -1092,29 +1164,6 @@ static void _framing_text_layout_free(PangoLayout *layout, PangoContext *context
   pango_font_description_free(fd);
 }
 
-// measure one text row without rasterizing it: the ROI planner runs on
-// every pipe evaluation and must not allocate a surface for the text it is
-// only reserving room for. This reports the TRUE size even past the surface
-// limit: the planner has to see the overrun to scale the row back down. Only
-// a size the measurement cannot produce at all (no text, degenerate font)
-// reports zero.
-static void _framing_text_metrics(const char *text, const double size_px,
-                                const char *fontdesc, int *w, int *h)
-{
-  *w = *h = 0;
-  if(!text || !*text || size_px < 2.0 || size_px > 1.0e6) return;
-
-  PangoContext *context = NULL;
-  PangoFontDescription *fd = NULL;
-  PangoLayout *layout = _framing_text_layout_new(text, size_px, fontdesc, &context, &fd);
-  int tw = 0, th = 0;
-  pango_layout_get_pixel_size(layout, &tw, &th);
-  _framing_text_layout_free(layout, context, fd);
-  if(tw < 1 || th < 1) return;
-  *w = tw + 2;
-  *h = th + 2;
-}
-
 // render one text line into a white-glyph coverage bitmap. The pango/cairo
 // pair below is premultiplied ARGB32 with white glyphs, whose un-premultiplied
 // encoded color is exactly 1.0 -- so the composite mix toward linear white by
@@ -1183,97 +1232,7 @@ static void _framing_free_text_row(_framing_text_row_t *row)
   row->w = row->h = 0;
 }
 
-// the row planner: both the ROI sizing and the render must agree on the
-// font sizes, the expanded texts and the measured metrics, so this is the
-// ONE place that decides them. `metrics` receives the measured row dims
-// (list order); widths also feed the canvas width so an overlong row widens
-// the frame instead of being clipped.
 #define FRAMING_MAX_ROWS 3
-
-typedef struct _framing_rows_plan_t
-{
-  char *text[FRAMING_MAX_ROWS];
-  double font_px[FRAMING_MAX_ROWS]; // the size each row is MEASURED and RENDERED at
-  int w[FRAMING_MAX_ROWS], h[FRAMING_MAX_ROWS];
-  int n;
-  int max_w;
-} _framing_rows_plan_t;
-
-// a text row is fitted to the picture's own width, which the yiyin canvas
-// is always at least as wide as: the text shrinks to the frame rather than
-// the frame growing to a paragraph, so the reserved canvas stays bounded
-// however much text is pasted in
-#define FRAMING_ROW_MAX_RATE 1.0
-
-static void _framing_plan_rows(_framing_rows_plan_t *plan, const int img_w, const int img_h,
-                             const dt_iop_borders_data_t *d, const dt_image_t *img)
-{
-  memset(plan, 0, sizeof(*plan));
-  if(!d->text_show || d->backdrop != DT_IOP_BORDERS_BACKDROP_BLUR) return;
-
-  int pw1 = 0, ph1 = 0;
-  _framing_pass1_canvas(img_w, img_h, d, &pw1, &ph1);
-  const int max_row_w = MAX(64, (int)((double)img_w * FRAMING_ROW_MAX_RATE));
-
-  plan->n = CLAMP(d->text_rows, 0, FRAMING_MAX_ROWS);
-  if(plan->n == 0) return;
-  plan->text[0] = _framing_expand_pattern(d->text_model, img);
-  plan->text[1] = plan->n > 1 ? _framing_expand_pattern(d->text_lens, img) : NULL;
-  plan->text[2] = plan->n > 2 ? _framing_expand_pattern(d->text_params, img) : NULL;
-  const float row_size[FRAMING_MAX_ROWS] = { d->text_size1, d->text_size2, d->text_size3 };
-  for(int r = 0; r < plan->n; r++) plan->font_px[r] = (double)pw1 * (row_size[r] / 100.0);
-
-  for(int r = 0; r < plan->n; r++)
-  {
-    _framing_text_metrics(plan->text[r], plan->font_px[r], d->text_font, &plan->w[r], &plan->h[r]);
-    // shrink to fit the cap rather than dropping the row. Advance is not
-    // perfectly linear in the size, so re-measure and repeat until the row
-    // actually fits (each pass moves the estimate closer; the loop is
-    // bounded in case a font refuses to cooperate).
-    for(int pass = 0; pass < 8 && plan->w[r] > max_row_w && plan->w[r] > 0; pass++)
-    {
-      const double scale = (double)max_row_w / (double)plan->w[r] * 0.98;
-      plan->font_px[r] = MAX(2.0, plan->font_px[r] * scale);
-      _framing_text_metrics(plan->text[r], plan->font_px[r], d->text_font, &plan->w[r], &plan->h[r]);
-    }
-    if(plan->w[r] > plan->max_w) plan->max_w = plan->w[r];
-  }
-}
-
-static void _framing_free_rows_plan(_framing_rows_plan_t *plan)
-{
-  for(int r = 0; r < plan->n; r++)
-  {
-    g_free(plan->text[r]);
-    plan->text[r] = NULL;
-  }
-  plan->n = 0;
-}
-
-// the yiyin bottom-slot stacking (composite :300-319 + the :543-545
-// last-row inflation quirk): the LIST-LAST row sits at the canvas bottom,
-// every earlier row above at round(prevTop - h). row_top[i] receives each
-// input row's top (list order).
-static void _framing_stack_text_rows(const _framing_text_row_t *rows, const int n_rows,
-                                   const int canvas_w, const int canvas_h,
-                                   const double bottom_offset_px,
-                                   int *const row_left, int *const row_top)
-{
-  int prev_top = 0;
-  for(int index = 0; index < n_rows; index++)
-  {
-    // reversed() order: the list-LAST row is index 0 (bottom-most)
-    const int r = n_rows - 1 - index;
-    const double height_d = (double)rows[r].h + (index == 0 ? bottom_offset_px : 0.0);
-    const int top = index == 0
-      ? (int)round((double)canvas_h - height_d)
-      : (int)round((double)prev_top - height_d);
-    const int left = (int)round(((double)canvas_w - (double)rows[r].w) / 2.0);
-    row_left[r] = left;
-    row_top[r] = top;
-    prev_top = top;
-  }
-}
 
 // blend the rendered rows onto the plane (in-place, linear white by the
 // coverage); rows whose bitmap leaves the canvas are clipped
@@ -1370,416 +1329,6 @@ static void _framing_process_film(const float *const in, float *const out,
       _framing_free_text_row(&cap);
     }
   }
-}
-
-
-// the blur backdrop proxy: aspect-preserving box downsample of the picture,
-// long edge capped (the yiyin genBlurImg square-stretch quirk is replaced
-// by an aspect-preserving proxy + normalized sampling)
-#define FRAMING_PROXY_LONG_EDGE 2048
-
-static void _framing_proxy_dims(const int w, const int h, int *pw, int *ph)
-{
-  const int long_edge = MIN(FRAMING_PROXY_LONG_EDGE, MAX(w, h));
-  if(MAX(w, h) <= long_edge)
-  {
-    *pw = w;
-    *ph = h;
-  }
-  else
-  {
-    const double scale = (double)long_edge / MAX(w, h);
-    *pw = MAX(1, (int)round(w * scale));
-    *ph = MAX(1, (int)round(h * scale));
-  }
-}
-
-static void _framing_box_downsample(const float *const in, const int sw, const int sh,
-                                  float *const out, const int dw, const int dh)
-{
-  DT_OMP_FOR()
-  for(int y = 0; y < dh; y++)
-  {
-    const int y0 = (int)floor((double)y * sh / dh);
-    int y1 = (int)ceil((double)(y + 1) * sh / dh);
-    y1 = MIN(y1, sh);
-    const int ye = MAX(y0, y1 - 1);
-    for(int x = 0; x < dw; x++)
-    {
-      const int x0 = (int)floor((double)x * sw / dw);
-      int x1 = (int)ceil((double)(x + 1) * sw / dw);
-      x1 = MIN(x1, sw);
-      const int xe = MAX(x0, x1 - 1);
-      float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-      for(int sy = y0; sy <= ye; sy++)
-      {
-        const float *src = in + ((size_t)sy * sw + (size_t)x0) * 4;
-        for(int sx = x0; sx <= xe; sx++)
-        {
-          acc[0] += src[0];
-          acc[1] += src[1];
-          acc[2] += src[2];
-          acc[3] += src[3];
-          src += 4;
-        }
-      }
-      const float count = (float)((xe - x0 + 1) * (ye - y0 + 1));
-      float *dst = out + ((size_t)y * dw + (size_t)x) * 4;
-      dst[0] = acc[0] / count;
-      dst[1] = acc[1] / count;
-      dst[2] = acc[2] / count;
-      dst[3] = acc[3] / count;
-    }
-  }
-}
-
-// the brightness probe: 16x16 box average of the proxy, mapped back to the
-// encoded scale for the tier selection; returns the linear overlay color
-static void _framing_probe_overlay(const float *const proxy, const int pw, const int ph,
-                                 const int adaptive, dt_aligned_pixel_t overlay,
-                                 int *has_overlay)
-{
-  *has_overlay = 0;
-  for(int c = 0; c < 4; c++) overlay[c] = 0.0f;
-  if(!adaptive) return;
-
-  // box average the proxy down to 16x16
-  const int dw = 16, dh = 16;
-  float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-  for(int y = 0; y < dh; y++)
-  {
-    const int y0 = (int)floor((double)y * ph / dh);
-    int y1 = (int)ceil((double)(y + 1) * ph / dh);
-    y1 = MIN(y1, ph);
-    const int ye = MAX(y0, y1 - 1);
-    for(int x = 0; x < dw; x++)
-    {
-      const int x0 = (int)floor((double)x * pw / dw);
-      int x1 = (int)ceil((double)(x + 1) * pw / dw);
-      x1 = MIN(x1, pw);
-      const int xe = MAX(x0, x1 - 1);
-      for(int sy = y0; sy <= ye; sy++)
-      {
-        const float *src = proxy + ((size_t)sy * pw + (size_t)x0) * 4;
-        for(int sx = x0; sx <= xe; sx++)
-        {
-          acc[0] += src[0];
-          acc[1] += src[1];
-          acc[2] += src[2];
-          acc[3] += src[3];
-          src += 4;
-        }
-      }
-    }
-  }
-  const float count = (float)(dw * dh);
-  const float mean[3] = { acc[0] / count, acc[1] / count, acc[2] / count };
-
-  // mean (linear) -> encoded 0-255 scale -> brightness tier -> the gray
-  // level as the overlay color, decoded back to linear
-  const float brightness8
-      = (_framing_srgb_encode(CLAMP(mean[0], 0.0f, 1.0f))
-         + _framing_srgb_encode(CLAMP(mean[1], 0.0f, 1.0f))
-         + _framing_srgb_encode(CLAMP(mean[2], 0.0f, 1.0f)))
-        / 3.0f * 255.0f;
-
-  float gray8 = 0.0f;
-  const int n_tiers = sizeof(_framing_tiers) / sizeof(_framing_tiers[0]);
-  for(int t = 0; t < n_tiers; t++)
-  {
-    if(brightness8 < _framing_tiers[t][0])
-    {
-      gray8 = _framing_tiers[t][1];
-      break;
-    }
-  }
-  if(gray8 <= 0.0f) return;
-
-  const float g = _framing_srgb_decode(gray8 / 255.0f);
-  overlay[0] = g;
-  overlay[1] = g;
-  overlay[2] = g;
-  overlay[3] = 0.2f;
-  *has_overlay = 1;
-}
-
-// bilinear clamp-to-edge sample of the proxy at normalized canvas coords
-static void _framing_sample_proxy(const float *const proxy, const int pw, const int ph,
-                                const float u, const float v, float *const out)
-{
-  const float fx = CLAMP(u * pw - 0.5f, 0.0f, (float)(pw - 1));
-  const float fy = CLAMP(v * ph - 0.5f, 0.0f, (float)(ph - 1));
-  const int x0 = (int)fx, y0 = (int)fy;
-  const int x1 = MIN(x0 + 1, pw - 1), y1 = MIN(y0 + 1, ph - 1);
-  const float dx = fx - x0, dy = fy - y0;
-  const float *p00 = proxy + ((size_t)y0 * pw + x0) * 4;
-  const float *p10 = proxy + ((size_t)y0 * pw + x1) * 4;
-  const float *p01 = proxy + ((size_t)y1 * pw + x0) * 4;
-  const float *p11 = proxy + ((size_t)y1 * pw + x1) * 4;
-  for(int c = 0; c < 4; c++)
-  {
-    const float top = p00[c] * (1.0f - dx) + p10[c] * dx;
-    const float bot = p01[c] * (1.0f - dx) + p11[c] * dx;
-    out[c] = top * (1.0f - dy) + bot * dy;
-  }
-}
-
-// the shadow plane: the rounded-rect SDF alpha stamped on a sub-plane that
-// covers the picture rect plus the blur fringe, then Gaussian blurred
-// (sigma = 0.5 * shadowBlur -- the CSS canvas shadowBlur unit is ~2 sigma)
-// `pic_x`/`pic_y` are the picture's origin INSIDE THIS OUTPUT PLANE (canvas
-// origin scaled, minus the plane's canvas offset) and `radius` is already in
-// plane pixels -- passing raw canvas values here is what misaligned the
-// shadow once the viewport could move.
-static float *_framing_shadow_plane(const int pic_x, const int pic_y,
-                                  const int iw, const int ih,
-                                  const int plane_w, const int plane_h,
-                                  const float radius, const double sigma,
-                                  int *sub_x, int *sub_y, int *sub_w, int *sub_h)
-{
-  const int margin = (int)ceil(3.0 * sigma + radius + 2.0);
-  *sub_x = MAX(0, pic_x - margin);
-  *sub_y = MAX(0, pic_y - margin);
-  *sub_w = MIN(plane_w, pic_x + iw + margin) - *sub_x;
-  *sub_h = MIN(plane_h, pic_y + ih + margin) - *sub_y;
-  if(*sub_w <= 0 || *sub_h <= 0) return NULL;
-
-  const float cx = pic_x + iw * 0.5f;
-  const float cy = pic_y + ih * 0.5f;
-  const float hx = iw * 0.5f, hy = ih * 0.5f;
-
-  const size_t n = (size_t)(*sub_w) * (*sub_h);
-  float *plane = dt_alloc_align_float(n);
-  if(!plane) return NULL;
-
-  DT_OMP_FOR()
-  for(int j = 0; j < *sub_h; j++)
-  {
-    const float py = j + *sub_y + 0.5f;
-    for(int i = 0; i < *sub_w; i++)
-    {
-      const float px = i + *sub_x + 0.5f;
-      plane[(size_t)j * (*sub_w) + i] =
-        _framing_rect_coverage(px, py, cx, cy, hx, hy, radius);
-    }
-  }
-
-  // dt_gaussian_init dereferences max/min unconditionally: alpha clamps
-  // to [0, 1]
-  const float smin[1] = { 0.0f };
-  const float smax[1] = { 1.0f };
-  dt_gaussian_t *g = dt_gaussian_init(*sub_w, *sub_h, 1, smax, smin, sigma, DT_IOP_GAUSSIAN_ZERO);
-  if(!g)
-  {
-    dt_free_align(plane);
-    return NULL;
-  }
-  dt_gaussian_blur(g, plane, plane);
-  dt_gaussian_free(g);
-  return plane;
-}
-
-// the blur-mode render leg (yiyin backdrop): proxy + dim overlay + shadow +
-// the rounded picture, plus the info rows. The caller has dispatched the
-// identity case; this always composes.
-static void _framing_render_blur(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               const void *const ivoid,
-                               void *const ovoid,
-                               const dt_iop_roi_t *const roi_in,
-                               const dt_iop_roi_t *const roi_out,
-                               const dt_iop_borders_data_t *d)
-{
-  const float *const in = (const float *const)ivoid;
-  float *const out = (float *const)ovoid;
-
-  // the picture info rows: the planner sizes the fonts and measures the
-  // texts, the render rasterizes them from the SAME plan so the reserved
-  // canvas and the drawn bitmaps cannot disagree
-  _framing_text_row_t rows[FRAMING_MAX_ROWS];
-  for(int r = 0; r < FRAMING_MAX_ROWS; r++)
-  {
-    rows[r].coverage = NULL;
-    rows[r].w = rows[r].h = 0;
-  }
-  int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-  // the plan must describe the WHOLE picture: it is what the canvas was
-  // sized for, and a viewport-sized plan would change the text size and the
-  // reserved slot on every zoom step
-  const int pic_w_full = piece->buf_in.width;
-  const int pic_h_full = piece->buf_in.height;
-  const float sc = roi_out->scale;
-  _framing_rows_plan_t plan;
-  _framing_plan_rows(&plan, pic_w_full, pic_h_full, d, &piece->pipe->image);
-  const int n_rows = plan.n;
-  // the layout takes the plan's own (unscaled) metrics; the bitmaps rasterise
-  // at the plane's scale
-  for(int r = 0; r < n_rows; r++)
-  {
-    rows_w[r] = plan.w[r];
-    rows_h[r] = plan.h[r];
-  }
-  if(n_rows)
-  {
-    for(int r = 0; r < n_rows; r++)
-      _framing_render_text_row(plan.text[r], plan.font_px[r] * sc, d->text_font, &rows[r]);
-  }
-  _framing_free_rows_plan(&plan);
-
-  _framing_layout_t L;
-  _framing_layout(&L, pic_w_full, pic_h_full, d, rows_w, rows_h, n_rows);
-  const int cw = roi_out->width, ch = roi_out->height;
-  // the picture scaled into this plane (geometry uses this, sampling uses roi_in)
-  const int pic_w_s = MAX(1, (int)roundf((float)piece->buf_in.width * sc));
-  const int pic_h_s = MAX(1, (int)roundf((float)piece->buf_in.height * sc));
-
-  // 1. the blur proxy (blur mode only)
-  float *proxy = NULL;
-  int pw = 0, ph = 0;
-  if(d->backdrop == DT_IOP_BORDERS_BACKDROP_BLUR)
-  {
-    _framing_proxy_dims(pic_w_s, pic_h_s, &pw, &ph);
-    proxy = dt_alloc_align_float((size_t)pw * ph * 4);
-    if(proxy)
-    {
-      _framing_box_downsample(in, roi_in->width, roi_in->height, proxy, pw, ph);
-      // sigma on the proxy: amount% * canvas height * 0.5, rescaled to the
-      // proxy by the vertical mapping
-      const double sigma_canvas = (d->blur_amount / 100.0) * ch * 0.5;
-      const double sigma_proxy = sigma_canvas * ((double)ph / (double)ch);
-      const float pmax[4] = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-      const float pmin[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_gaussian_t *g = dt_gaussian_init(pw, ph, 4, pmax, pmin, sigma_proxy, DT_IOP_GAUSSIAN_ZERO);
-      if(g)
-      {
-        dt_gaussian_blur(g, proxy, proxy);
-        dt_gaussian_free(g);
-      }
-    }
-  }
-
-  // 2. the adaptive dim overlay (blur mode only)
-  dt_aligned_pixel_t overlay = { 0.0f };
-  int has_overlay = 0;
-  if(d->backdrop == DT_IOP_BORDERS_BACKDROP_BLUR && proxy)
-    _framing_probe_overlay(proxy, pw, ph, d->adaptive_backdrop, overlay, &has_overlay);
-
-  // geometry, output-plane px: canvas values scaled into this plane, then
-  // shifted by the plane's own canvas offset
-  const int pic_x = (int)roundf(L.main_left * sc) - roi_out->x;
-  const int pic_y = (int)roundf(L.main_top * sc) - roi_out->y;
-  // the picture is the WHOLE image scaled into this plane; roi_in may be a
-  // window of it, so geometry and sampling use different sizes
-  const float cx = pic_x + pic_w_s * 0.5f;
-  const float cy = pic_y + pic_h_s * 0.5f;
-  const float hx = pic_w_s * 0.5f, hy = pic_h_s * 0.5f;
-  const float radius = (float)(L.radius * sc);
-
-  // the canvas in this plane's pixels: what the backdrop and the text rows
-  // are laid out against
-  const int canvas_w_s = (int)roundf(L.canvas_w * sc);
-  const int canvas_h_s = (int)roundf(L.canvas_h * sc);
-
-  // 3. the shadow plane (plane-relative, radius already scaled)
-  const float fill[4] = { d->color[0], d->color[1], d->color[2], 1.0f };
-  float *shadow = NULL;
-  int sub_x = 0, sub_y = 0, sub_w = 0, sub_h = 0;
-  if(L.shadow_blur > 0.0)
-  {
-    const double sigma = L.shadow_blur * 0.5 * sc;
-    shadow = _framing_shadow_plane(pic_x, pic_y, pic_w_s, pic_h_s,
-                                 roi_out->width, roi_out->height,
-                                 radius, sigma, &sub_x, &sub_y, &sub_w, &sub_h);
-  }
-
-  DT_OMP_FOR()
-  for(int j = 0; j < ch; j++)
-  {
-    const float py = j + 0.5f;
-    float *o = out + (size_t)j * cw * 4;
-
-    for(int i = 0; i < cw; i++)
-    {
-      const float px = i + 0.5f;
-
-      // backdrop: the blurred proxy is stretched across the whole CANVAS, so
-      // the sample coordinate is the canvas position of this plane pixel --
-      // normalising by the viewport would slide the backdrop under the frame
-      if(proxy)
-      {
-        const float canvas_x = (float)(i + roi_out->x);
-        const float canvas_y = (float)(j + roi_out->y);
-        _framing_sample_proxy(proxy, pw, ph,
-                            canvas_x / (float)canvas_w_s, canvas_y / (float)canvas_h_s, o);
-      }
-      else
-      {
-        o[0] = fill[0];
-        o[1] = fill[1];
-        o[2] = fill[2];
-        o[3] = 1.0f;
-      }
-
-      if(has_overlay)
-      {
-        o[0] = o[0] + (overlay[0] - o[0]) * overlay[3];
-        o[1] = o[1] + (overlay[1] - o[1]) * overlay[3];
-        o[2] = o[2] + (overlay[2] - o[2]) * overlay[3];
-      }
-
-      // shadow darkens beneath the picture
-      if(shadow)
-      {
-        const int si = i - sub_x, sj = j - sub_y;
-        if(si >= 0 && sj >= 0 && si < sub_w && sj < sub_h)
-        {
-          const float a = CLAMP(shadow[(size_t)sj * sub_w + si], 0.0f, 1.0f);
-          o[0] *= 1.0f - a;
-          o[1] *= 1.0f - a;
-          o[2] *= 1.0f - a;
-        }
-      }
-
-      // the picture, 1:1, rounded-rect clipped. (i,j) is a plane pixel; the
-      // picture's own pixel is that minus the picture origin in the plane,
-      // and roi_in->x/y says where that picture window starts
-      const int su = i - pic_x, sv = j - pic_y;
-      if(su >= 0 && sv >= 0 && su < pic_w_s && sv < pic_h_s)
-      {
-        const int bx = su - roi_in->x, by = sv - roi_in->y;
-        if(bx < 0 || by < 0 || bx >= roi_in->width || by >= roi_in->height) { o[3] = 1.0f; o += 4; continue; }
-        const float *m = in + ((size_t)by * roi_in->width + bx) * 4;
-        const float cover = _framing_rect_coverage(px, py, cx, cy, hx, hy, radius);
-        o[0] = o[0] + (m[0] - o[0]) * cover;
-        o[1] = o[1] + (m[1] - o[1]) * cover;
-        o[2] = o[2] + (m[2] - o[2]) * cover;
-      }
-      o[3] = 1.0f;
-      o += 4;
-    }
-  }
-
-  // 5. the picture info rows, stacked bottom-up into the bottom slot
-  if(n_rows)
-  {
-    int row_left[FRAMING_MAX_ROWS], row_top[FRAMING_MAX_ROWS];
-    // the rows stack against the CANVAS (scaled), not this viewport; shifting
-    // them by the plane's canvas offset is what keeps them in the frame
-    _framing_stack_text_rows(rows, n_rows, canvas_w_s, canvas_h_s,
-                           L.text_bottom * sc, row_left, row_top);
-    for(int r = 0; r < n_rows; r++)
-    {
-      row_left[r] -= roi_out->x;
-      row_top[r] -= roi_out->y;
-    }
-    const float white[3] = { 1.0f, 1.0f, 1.0f };
-    _framing_composite_text_rows(out, cw, ch, rows, n_rows, row_left, row_top, white,
-                               d->text_opacity / 100.0f);
-  }
-  for(int r = 0; r < 2; r++) _framing_free_text_row(&rows[r]);
-
-  if(proxy) dt_free_align(proxy);
-  if(shadow) dt_free_align(shadow);
 }
 
 
@@ -1934,307 +1483,7 @@ static cl_int _framing_process_film_cl(dt_iop_borders_global_data_t *gd, const i
 }
 
 
-// the blur-mode render leg on device
-static cl_int _framing_render_blur_cl(dt_iop_module_t *self,
-                                    dt_dev_pixelpipe_iop_t *piece,
-                                    cl_mem dev_in,
-                                    cl_mem dev_out,
-                                    const dt_iop_roi_t *const roi_in,
-                                    const dt_iop_roi_t *const roi_out,
-                                    const dt_iop_borders_data_t *d)
-{
-  dt_iop_borders_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-  cl_int err = CL_SUCCESS;
 
-  // the picture info rows: the planner sizes the fonts and measures the
-  // texts, the render rasterizes them from the SAME plan so the reserved
-  // canvas and the drawn bitmaps cannot disagree
-  _framing_text_row_t rows[FRAMING_MAX_ROWS];
-  for(int r = 0; r < FRAMING_MAX_ROWS; r++)
-  {
-    rows[r].coverage = NULL;
-    rows[r].w = rows[r].h = 0;
-  }
-  // the plan and the layout describe the WHOLE picture (see the CPU leg)
-  const int pic_w_full = piece->buf_in.width;
-  const int pic_h_full = piece->buf_in.height;
-  const float sc = roi_out->scale;
-  int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-  _framing_rows_plan_t plan;
-  _framing_plan_rows(&plan, pic_w_full, pic_h_full, d, &piece->pipe->image);
-  const int n_rows = plan.n;
-  // the layout takes the plan's OWN (unscaled) metrics -- scaling the
-  // rendered bitmaps back down would compound rounding and drift the canvas
-  for(int r = 0; r < n_rows; r++)
-  {
-    rows_w[r] = plan.w[r];
-    rows_h[r] = plan.h[r];
-  }
-  _framing_layout_t L;
-  _framing_layout(&L, pic_w_full, pic_h_full, d, rows_w, rows_h, n_rows);
-
-  // the bitmaps are rasterised at the plane's scale
-  if(n_rows)
-  {
-    for(int r = 0; r < n_rows; r++)
-      _framing_render_text_row(plan.text[r], plan.font_px[r] * sc, d->text_font, &rows[r]);
-  }
-  _framing_free_rows_plan(&plan);
-  const int cw = roi_out->width, ch = roi_out->height;
-
-  // composite/SDF geometry, output-plane px
-  const int pic_x = (int)roundf(L.main_left * sc) - roi_out->x;
-  const int pic_y = (int)roundf(L.main_top * sc) - roi_out->y;
-  const int pic_w_s = MAX(1, (int)roundf((float)piece->buf_in.width * sc));
-  const int pic_h_s = MAX(1, (int)roundf((float)piece->buf_in.height * sc));
-  const float sdf_cx = pic_x + pic_w_s * 0.5f;
-  const float sdf_cy = pic_y + pic_h_s * 0.5f;
-  const float sdf_hx = pic_w_s * 0.5f;
-  const float sdf_hy = pic_h_s * 0.5f;
-  const float sdf_radius = (float)(L.radius * sc);
-  const float main_offset_x = (float)pic_x;
-  const float main_offset_y = (float)pic_y;
-  const float main_size_w = (float)pic_w_s;
-  const float main_size_h = (float)pic_h_s;
-  // the main texture is the roi_in WINDOW of the picture, so the kernel needs
-  // that window's origin inside the picture to index it
-  const int main_win_x = roi_in->x;
-  const int main_win_y = roi_in->y;
-  const int canvas_w_s = (int)roundf(L.canvas_w * sc);
-  const int canvas_h_s = (int)roundf(L.canvas_h * sc);
-
-  // device temporaries, declared ahead of any goto that skips them
-  cl_mem dev_proxy = NULL, dev_proxy2 = NULL, dev_shadow = NULL;
-
-  // 1. the blur proxy (device side, blur mode only)
-  int pw = 0, ph = 0;
-  const int wants_blur = d->backdrop == DT_IOP_BORDERS_BACKDROP_BLUR;
-  if(wants_blur)
-  {
-    _framing_proxy_dims(pic_w_s, pic_h_s, &pw, &ph);
-    dev_proxy = dt_opencl_alloc_device(devid, pw, ph, 4 * sizeof(float));
-    dev_proxy2 = dt_opencl_alloc_device(devid, pw, ph, 4 * sizeof(float));
-    if(!dev_proxy || !dev_proxy2)
-    {
-      dt_print(DT_DEBUG_OPENCL, "[framing] can't allocate proxy buffers on gpu");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto finish;
-    }
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_framing_downsample, pw, ph,
-                                           CLARG(dev_in), CLARG(dev_proxy),
-                                           CLARG(roi_in->width), CLARG(roi_in->height),
-                                           CLARG(pw), CLARG(ph));
-    if(err != CL_SUCCESS) goto finish;
-
-    const double sigma_canvas = (d->blur_amount / 100.0) * ch * 0.5;
-    const double sigma_proxy = sigma_canvas * ((double)ph / (double)ch);
-    const float pmax[4] = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-    const float pmin[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    dt_gaussian_cl_t *g = dt_gaussian_init_cl(devid, pw, ph, 4, pmax, pmin, sigma_proxy,
-                                              DT_IOP_GAUSSIAN_ZERO);
-    if(g)
-    {
-      err = dt_gaussian_blur_cl(g, dev_proxy, dev_proxy2);
-      dt_gaussian_free_cl(g);
-      if(err != CL_SUCCESS) goto finish;
-      cl_mem t = dev_proxy;
-      dev_proxy = dev_proxy2;
-      dev_proxy2 = t;
-    }
-  }
-
-  // 2. the adaptive dim overlay: a 16x16 box-average probe read back for
-  //    the tier selection (the blur keeps the mean, so the proxy result is
-  //    the same as the picture one)
-  dt_aligned_pixel_t overlay = { 0.0f };
-  int has_overlay = 0;
-  if(wants_blur && d->adaptive_backdrop)
-  {
-    const int probe_w = 16, probe_h = 16;
-    cl_mem dev_probe = dt_opencl_alloc_device(devid, probe_w, probe_h, 4 * sizeof(float));
-    if(dev_probe)
-    {
-      cl_int e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_framing_downsample,
-                                                  probe_w, probe_h,
-                                                  CLARG(dev_in), CLARG(dev_probe),
-                                                  CLARG(roi_in->width), CLARG(roi_in->height),
-                                                  CLARG(probe_w), CLARG(probe_h));
-      if(e == CL_SUCCESS)
-      {
-        const size_t region[3] = { probe_w, probe_h, 1 };
-        float probe[16 * 16 * 4];
-        e = dt_opencl_read_host_from_image_raw(devid, probe, dev_probe, CLIMG_ORIGIN,
-                                               region, 0, CL_TRUE);
-        if(e == CL_SUCCESS)
-        {
-          float acc[3] = { 0.0f, 0.0f, 0.0f };
-          for(int p = 0; p < probe_w * probe_h; p++)
-          {
-            acc[0] += probe[p * 4];
-            acc[1] += probe[p * 4 + 1];
-            acc[2] += probe[p * 4 + 2];
-          }
-          const float mean[3] = { acc[0] / (probe_w * probe_h),
-                                  acc[1] / (probe_w * probe_h),
-                                  acc[2] / (probe_w * probe_h) };
-          const float brightness8
-              = (_framing_srgb_encode(CLAMP(mean[0], 0.0f, 1.0f))
-                 + _framing_srgb_encode(CLAMP(mean[1], 0.0f, 1.0f))
-                 + _framing_srgb_encode(CLAMP(mean[2], 0.0f, 1.0f)))
-                / 3.0f * 255.0f;
-          const int n_tiers = sizeof(_framing_tiers) / sizeof(_framing_tiers[0]);
-          float gray8 = 0.0f;
-          for(int t = 0; t < n_tiers; t++)
-          {
-            if(brightness8 < _framing_tiers[t][0])
-            {
-              gray8 = _framing_tiers[t][1];
-              break;
-            }
-          }
-          if(gray8 > 0.0f)
-          {
-            const float gg = _framing_srgb_decode(gray8 / 255.0f);
-            overlay[0] = gg;
-            overlay[1] = gg;
-            overlay[2] = gg;
-            overlay[3] = 0.2f;
-            has_overlay = 1;
-          }
-        }
-      }
-      dt_opencl_release_mem_object(dev_probe);
-    }
-  }
-
-  // 3. the shadow plane (sub-plane around the picture rect, device side)
-  int sub_x = 0, sub_y = 0, sub_w = 0, sub_h = 0;
-  if(L.shadow_blur > 0.0)
-  {
-    const double sigma = L.shadow_blur * 0.5 * sc;
-    const int margin = (int)ceil(3.0 * sigma + sdf_radius + 2.0);
-    sub_x = MAX(0, pic_x - margin);
-    sub_y = MAX(0, pic_y - margin);
-    sub_w = MIN(cw, pic_x + pic_w_s + margin) - sub_x;
-    sub_h = MIN(ch, pic_y + pic_h_s + margin) - sub_y;
-
-    if(sub_w > 0 && sub_h > 0)
-    {
-      dev_shadow = dt_opencl_alloc_device(devid, sub_w, sub_h, 4 * sizeof(float));
-      cl_mem dev_shadow2 = dt_opencl_alloc_device(devid, sub_w, sub_h, 4 * sizeof(float));
-      if(!dev_shadow || !dev_shadow2)
-      {
-        if(dev_shadow2) dt_opencl_release_mem_object(dev_shadow2);
-        dt_print(DT_DEBUG_OPENCL, "[framing] can't allocate shadow buffers on gpu");
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        goto finish;
-      }
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_framing_shadow_sdf, sub_w, sub_h,
-                                             CLARG(dev_shadow),
-                                             CLARG(sub_w), CLARG(sub_h),
-                                             CLARG(sdf_cx), CLARG(sdf_cy),
-                                             CLARG(sdf_hx), CLARG(sdf_hy),
-                                             CLARG(sdf_radius),
-                                             CLARG(sub_x), CLARG(sub_y));
-      if(err != CL_SUCCESS)
-      {
-        dt_opencl_release_mem_object(dev_shadow2);
-        goto finish;
-      }
-      const float smin[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-      const float smax[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-      dt_gaussian_cl_t *g = dt_gaussian_init_cl(devid, sub_w, sub_h, 4, smax, smin, sigma,
-                                                DT_IOP_GAUSSIAN_ZERO);
-      if(g)
-      {
-        err = dt_gaussian_blur_cl(g, dev_shadow, dev_shadow2);
-        dt_gaussian_free_cl(g);
-        if(err != CL_SUCCESS)
-        {
-          dt_opencl_release_mem_object(dev_shadow2);
-          goto finish;
-        }
-        // the blur lands in dev_shadow2: swap it into place (the proxy leg
-        // above does the same). Without this the composite reads the
-        // unblurred SDF stamp and the shadow falls off in one pixel.
-        cl_mem t = dev_shadow;
-        dev_shadow = dev_shadow2;
-        dev_shadow2 = t;
-        dt_opencl_release_mem_object(dev_shadow2);
-      }
-      else
-      {
-        dt_opencl_release_mem_object(dev_shadow2);
-        dt_opencl_release_mem_object(dev_shadow);
-        dev_shadow = NULL; // fall through: composite without the shadow
-      }
-    }
-  }
-
-  // 4. composite
-  const int has_blur = wants_blur && dev_proxy ? 1 : 0;
-  // CLARG takes the address of its argument, so every argument must outlive
-  // the call -- a ternary is an rvalue and dwells in a temporary
-  cl_mem blur_arg = dev_proxy ? dev_proxy : dev_in;
-  cl_mem shadow_arg = dev_shadow ? dev_shadow : dev_in;
-  const int has_shadow_arg = dev_shadow ? 1 : 0;
-  err = dt_opencl_enqueue_kernel_2d_args
-    (devid, gd->kernel_framing_composite, cw, ch,
-     CLARG(dev_in), CLARG(blur_arg), CLARG(shadow_arg),
-     CLARG(dev_out),
-     CLARG(has_blur), CLARG(has_overlay),
-     CLARG(has_shadow_arg),
-     CLARG(d->color[0]), CLARG(d->color[1]), CLARG(d->color[2]),
-     CLARG(overlay[0]), CLARG(overlay[1]), CLARG(overlay[2]), CLARG(overlay[3]),
-     CLARG(main_offset_x), CLARG(main_offset_y),
-     CLARG(main_size_w), CLARG(main_size_h),
-     CLARG(main_win_x), CLARG(main_win_y),
-     CLARG(sdf_cx), CLARG(sdf_cy), CLARG(sdf_hx), CLARG(sdf_hy),
-     CLARG(sdf_radius),
-     CLARG(cw), CLARG(ch),
-     CLARG(canvas_w_s), CLARG(canvas_h_s),
-     CLARGINT(roi_out->x), CLARGINT(roi_out->y),
-     CLARG(pw), CLARG(ph),
-     CLARG(sub_x), CLARG(sub_y), CLARG(sub_w), CLARG(sub_h));
-
-  // 5. the picture info rows over the composited plane
-  if(err == CL_SUCCESS && n_rows)
-  {
-    int row_left[FRAMING_MAX_ROWS], row_top[FRAMING_MAX_ROWS];
-    _framing_stack_text_rows(rows, n_rows, canvas_w_s, canvas_h_s,
-                           L.text_bottom * sc, row_left, row_top);
-    for(int r = 0; r < n_rows; r++)
-    {
-      row_left[r] -= roi_out->x;
-      row_top[r] -= roi_out->y;
-    }
-    float *tex = NULL;
-    int tex_w = 0, tex_h = 0, tex_x = 0, tex_y = 0;
-    _framing_pack_text_tex(rows, row_left, row_top, n_rows, &tex, &tex_w, &tex_h, &tex_x, &tex_y);
-    if(tex)
-    {
-      cl_mem dev_tex = _framing_upload_tex(devid, tex, tex_w, tex_h);
-      if(dev_tex)
-      {
-        const float white[3] = { 1.0f, 1.0f, 1.0f };
-        const cl_int e = _framing_cl_text_over(gd, devid, dev_out, dev_tex, tex_w, tex_h,
-                                             tex_x, tex_y, cw, ch, white,
-                                             d->text_opacity / 100.0f);
-        if(e != CL_SUCCESS) err = e;
-        dt_opencl_release_mem_object(dev_tex);
-      }
-      dt_free_align(tex);
-    }
-  }
-  for(int r = 0; r < 2; r++) _framing_free_text_row(&rows[r]);
-
-finish:
-  if(dev_proxy) dt_opencl_release_mem_object(dev_proxy);
-  if(dev_proxy2) dt_opencl_release_mem_object(dev_proxy2);
-  if(dev_shadow) dt_opencl_release_mem_object(dev_shadow);
-  return err;
-}
 
 
 #endif
@@ -2295,7 +1544,6 @@ gboolean distort_transform(dt_iop_module_t *self,
   {
     // blur/film: the picture sits at its layout origin on the grown canvas
     if(_framing_is_identity(d)) return TRUE;
-    _framing_layout_t L;
     if(d->mode == DT_IOP_BORDERS_MODE_FILM)
     {
       _framing_film_geom_t G;
@@ -2310,14 +1558,9 @@ gboolean distort_transform(dt_iop_module_t *self,
       }
       return TRUE;
     }
-    int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-    _framing_rows_plan_t plan;
-    _framing_plan_rows(&plan, piece->buf_in.width, piece->buf_in.height, d, &piece->pipe->image);
-    for(int r = 0; r < plan.n; r++) { rows_w[r] = plan.w[r]; rows_h[r] = plan.h[r]; }
-    const int n_rows = plan.n;
-    _framing_free_rows_plan(&plan);
-    _framing_layout(&L, piece->buf_in.width, piece->buf_in.height, d, rows_w, rows_h, n_rows);
-    const float dx = (float)L.main_left, dy = (float)L.main_top;
+    _framing_geom_t G;
+    _framing_geometry(&G, d, piece->buf_in.width, piece->buf_in.height, &piece->pipe->image);
+    const float dx = (float)G.main_left, dy = (float)G.main_top;
     float *const pts = DT_IS_ALIGNED(points);
     DT_OMP_FOR(if(points_count > 100))
     for(size_t i = 0; i < points_count * 2; i += 2)
@@ -2358,7 +1601,6 @@ gboolean distort_backtransform(dt_iop_module_t *self,
   if(d->mode != DT_IOP_BORDERS_MODE_BASIC)
   {
     if(_framing_is_identity(d)) return TRUE;
-    _framing_layout_t L;
     float dx = 0.0f, dy = 0.0f;
     if(d->mode == DT_IOP_BORDERS_MODE_FILM)
     {
@@ -2368,15 +1610,10 @@ gboolean distort_backtransform(dt_iop_module_t *self,
     }
     else
     {
-      int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-      _framing_rows_plan_t plan;
-      _framing_plan_rows(&plan, piece->buf_in.width, piece->buf_in.height, d, &piece->pipe->image);
-      for(int r = 0; r < plan.n; r++) { rows_w[r] = plan.w[r]; rows_h[r] = plan.h[r]; }
-      const int n_rows = plan.n;
-      _framing_free_rows_plan(&plan);
-      _framing_layout(&L, piece->buf_in.width, piece->buf_in.height, d, rows_w, rows_h, n_rows);
-      dx = (float)L.main_left;
-      dy = (float)L.main_top;
+      _framing_geom_t G;
+      _framing_geometry(&G, d, piece->buf_in.width, piece->buf_in.height, &piece->pipe->image);
+      dx = (float)G.main_left;
+      dy = (float)G.main_top;
     }
     float *const pts = DT_IS_ALIGNED(points);
     DT_OMP_FOR(if(points_count > 100))
@@ -2428,16 +1665,10 @@ void distort_mask(dt_iop_module_t *self,
     }
     else if(!_framing_is_identity(d))
     {
-      _framing_layout_t L;
-      int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-      _framing_rows_plan_t plan;
-      _framing_plan_rows(&plan, roi_in->width, roi_in->height, d, &piece->pipe->image);
-      for(int r = 0; r < plan.n; r++) { rows_w[r] = plan.w[r]; rows_h[r] = plan.h[r]; }
-      const int n_rows = plan.n;
-      _framing_free_rows_plan(&plan);
-      _framing_layout(&L, roi_in->width, roi_in->height, d, rows_w, rows_h, n_rows);
-      bx = CLAMP(L.main_left, 0, roi_out->width - roi_in->width);
-      by = CLAMP(L.main_top, 0, roi_out->height - roi_in->height);
+      _framing_geom_t G;
+      _framing_geometry(&G, d, roi_in->width, roi_in->height, &piece->pipe->image);
+      bx = CLAMP(G.main_left, 0, roi_out->width - roi_in->width);
+      by = CLAMP(G.main_top, 0, roi_out->height - roi_in->height);
     }
     DT_OMP_FOR()
     for(int j = 0; j < roi_in->height; j++)
@@ -2492,16 +1723,10 @@ static gboolean _framing_picture_rect(const dt_dev_pixelpipe_iop_t *piece,
   }
   else if(d->mode == DT_IOP_BORDERS_MODE_BLUR)
   {
-    int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-    _framing_rows_plan_t plan;
-    _framing_plan_rows(&plan, in->width, in->height, d, &piece->pipe->image);
-    for(int r = 0; r < plan.n; r++) { rows_w[r] = plan.w[r]; rows_h[r] = plan.h[r]; }
-    const int n_rows = plan.n;
-    _framing_free_rows_plan(&plan);
-    _framing_layout_t L;
-    _framing_layout(&L, in->width, in->height, d, rows_w, rows_h, n_rows);
-    picture->x = CLAMP(L.main_left, 0, out->width - in->width);
-    picture->y = CLAMP(L.main_top, 0, out->height - in->height);
+    _framing_geom_t G;
+    _framing_geometry(&G, d, in->width, in->height, &piece->pipe->image);
+    picture->x = CLAMP(G.main_left, 0, out->width - in->width);
+    picture->y = CLAMP(G.main_top, 0, out->height - in->height);
   }
   else
   {
@@ -2549,16 +1774,10 @@ void modify_roi_out(dt_iop_module_t *self,
   if(d->mode == DT_IOP_BORDERS_MODE_BLUR)
   {
     if(_framing_is_identity(d)) return;
-    int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-    _framing_rows_plan_t plan;
-    _framing_plan_rows(&plan, roi_in->width, roi_in->height, d, &piece->pipe->image);
-    for(int r = 0; r < plan.n; r++) { rows_w[r] = plan.w[r]; rows_h[r] = plan.h[r]; }
-    const int n_rows = plan.n;
-    _framing_free_rows_plan(&plan);
-    _framing_layout_t L;
-    _framing_layout(&L, roi_in->width, roi_in->height, d, rows_w, rows_h, n_rows);
-    roi_out->width = MIN(MAX(L.canvas_w, roi_in->width), roi_in->width * 8);
-    roi_out->height = MIN(MAX(L.canvas_h, roi_in->height), roi_in->height * 8);
+    _framing_geom_t G;
+    if(!_framing_geometry(&G, d, roi_in->width, roi_in->height, &piece->pipe->image)) return;
+    roi_out->width = MIN(MAX(G.canvas_w, roi_in->width), roi_in->width * 8);
+    roi_out->height = MIN(MAX(G.canvas_h, roi_in->height), roi_in->height * 8);
     return;
   }
 
@@ -2681,18 +1900,10 @@ void modify_roi_in(dt_iop_module_t *self,
     }
     else if(!_framing_is_identity(d))
     {
-      int rows_w[FRAMING_MAX_ROWS] = { 0, 0, 0 }, rows_h[FRAMING_MAX_ROWS] = { 0, 0, 0 };
-      _framing_rows_plan_t plan;
-      _framing_plan_rows(&plan, piece->buf_in.width, piece->buf_in.height, d,
-                       &piece->pipe->image);
-      for(int r = 0; r < plan.n; r++) { rows_w[r] = plan.w[r]; rows_h[r] = plan.h[r]; }
-      const int n_rows = plan.n;
-      _framing_free_rows_plan(&plan);
-      _framing_layout_t L;
-      _framing_layout(&L, piece->buf_in.width, piece->buf_in.height, d,
-                    rows_w, rows_h, n_rows);
-      origin_x = (int)roundf(L.main_left * roi_out->scale);
-      origin_y = (int)roundf(L.main_top * roi_out->scale);
+      _framing_geom_t G;
+      _framing_geometry(&G, d, piece->buf_in.width, piece->buf_in.height, &piece->pipe->image);
+      origin_x = (int)roundf(G.main_left * roi_out->scale);
+      origin_y = (int)roundf(G.main_top * roi_out->scale);
     }
 
     const float p_inw = (float)piece->buf_in.width * roi_out->scale;
@@ -2814,7 +2025,27 @@ int process_cl(dt_iop_module_t *self,
       return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN,
                                           region);
     }
-    return _framing_render_blur_cl(self, piece, dev_in, dev_out, roi_in, roi_out, d);
+    // the blur frame is painted on the CPU by the yiyin core: bring the input
+    // window to the host, render it, and send the canvas window back
+    const size_t in_count = (size_t)roi_in->width * roi_in->height * 4;
+    const size_t out_count = (size_t)roi_out->width * roi_out->height * 4;
+    float *host_in = dt_alloc_align_float(in_count);
+    float *host_out = dt_alloc_align_float(out_count);
+    if(host_in && host_out)
+    {
+      err = dt_opencl_copy_image_to_host(devid, host_in, dev_in, roi_in->width, roi_in->height, 16);
+      if(err == CL_SUCCESS)
+      {
+        _framing_render_blur(self, piece, host_in, host_out, roi_in, roi_out, d);
+        err = dt_opencl_write_host_to_image(devid, host_out, dev_out, roi_out->width,
+                                            roi_out->height, 16);
+      }
+    }
+    else
+      err = DT_OPENCL_DEFAULT_ERROR;
+    dt_free_align(host_in);
+    dt_free_align(host_out);
+    return err;
   }
 
   dt_iop_border_positions_t binfo;
@@ -2876,14 +2107,11 @@ void init_global(dt_iop_module_so_t *self)
   // framing.cl sits at the far end of programs.conf: a fork-only kernel takes a
   // slot above the upstream sequence so upstream additions at the tail cannot
   // collide with it
-  const int program_f = 200; // framing.cl from programs.conf (blur/film legs)
+  const int program_f = 200; // framing.cl from programs.conf (film leg)
 
   dt_iop_borders_global_data_t *gd = malloc(sizeof(dt_iop_borders_global_data_t));
   self->data = gd;
   gd->kernel_borders_fill = dt_opencl_create_kernel(program, "borders_fill");
-  gd->kernel_framing_composite = dt_opencl_create_kernel(program_f, "framing_blur_composite");
-  gd->kernel_framing_shadow_sdf = dt_opencl_create_kernel(program_f, "framing_shadow_sdf");
-  gd->kernel_framing_downsample = dt_opencl_create_kernel(program_f, "framing_downsample");
   gd->kernel_framing_film_composite = dt_opencl_create_kernel(program_f, "framing_film_composite");
   gd->kernel_framing_text_over = dt_opencl_create_kernel(program_f, "framing_text_over");
 }
@@ -2893,9 +2121,6 @@ void cleanup_global(dt_iop_module_so_t *self)
 {
   dt_iop_borders_global_data_t *gd = self->data;
   dt_opencl_free_kernel(gd->kernel_borders_fill);
-  dt_opencl_free_kernel(gd->kernel_framing_composite);
-  dt_opencl_free_kernel(gd->kernel_framing_shadow_sdf);
-  dt_opencl_free_kernel(gd->kernel_framing_downsample);
   dt_opencl_free_kernel(gd->kernel_framing_film_composite);
   dt_opencl_free_kernel(gd->kernel_framing_text_over);
   free(self->data);
@@ -2978,6 +2203,11 @@ void init(dt_iop_module_t *self)
   d->mini_top_bottom_margin = 10.0f;
 
   _seed_text_defaults(self);
+
+  // scan the system fonts for the yiyin framing core here, not on the first preview
+  if(framing_ffi_warmup() != 0)
+    dt_print(DT_DEBUG_ALWAYS, "[borders] yiyin framing core warmup failed: %s\n",
+             framing_ffi_last_error());
 }
 
 // picks up a preferences change for the next instance without a restart

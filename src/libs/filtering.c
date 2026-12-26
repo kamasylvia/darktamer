@@ -463,13 +463,14 @@ static void _filters_update_params(dt_lib_filtering_t *d)
     snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/mode%1d", i);
     p->rule[i].mode = dt_conf_get_int(confname);
 
-    /* get on-off */
-    snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/off%1d", i);
-    p->rule[i].off = dt_conf_get_int(confname);
-
     /* get topbar */
     snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/top%1d", i);
     p->rule[i].topbar = dt_conf_get_int(confname);
+
+    /* get on-off; a rule pinned to the toolbar has no toggle, so a stale
+       off flag saved in the config must not disable it */
+    snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/off%1d", i);
+    p->rule[i].off = p->rule[i].topbar ? FALSE : dt_conf_get_int(confname);
 
     /* get string */
     snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/string%1d", i);

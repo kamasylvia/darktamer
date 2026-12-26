@@ -2823,7 +2823,11 @@ void dt_collection_update_query(const dt_collection_t *collection,
     snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/mode%1d", i);
     const int mode = dt_conf_get_int(confname);
     snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/off%1d", i);
-    const int off = dt_conf_get_int(confname);
+    int off = dt_conf_get_int(confname);
+    // a rule pinned to the toolbar has no on/off toggle (see _filters_gui_update),
+    // so its text alone decides whether it filters
+    snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/top%1d", i);
+    if(dt_conf_get_int(confname)) off = FALSE;
 
     _get_query_part(property, text, mode, off, &nb, &query_parts[i + num_rules]);
 

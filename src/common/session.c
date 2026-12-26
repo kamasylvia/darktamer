@@ -836,17 +836,27 @@ void dt_session_after_open(const struct dt_database_t *dt_db)
 
   _write_last_file(_active_root, session_id);
   g_free(session_id);
+}
 
-  // filters saved for another library (for example "rating >= 1") must not
-  // hide the images this session was opened to show
+/* filters belong to the library they were set in: a rule like "rating >= 1"
+   from the library being left must not hide the images of the session
+   opened next. clearing the rule text (not only the off flag) leaves the
+   toolbar showing the same all-images filter the query runs */
+static void _session_clear_filters(void)
+{
   int n_filters = dt_conf_get_int("plugins/lighttable/filtering/num_rules");
   if(n_filters < 0) n_filters = 0;
   if(n_filters > 10) n_filters = 10;
   for(int i = 0; i < n_filters; i++)
   {
     char confname[64];
+    snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/string%1d", i);
+    dt_conf_set_string(confname, "");
+    snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/top%1d", i);
+    const int top = dt_conf_get_int(confname);
+    // only panel rules carry an off flag; a toolbar rule is on whenever it has text
     snprintf(confname, sizeof(confname), "plugins/lighttable/filtering/off%1d", i);
-    dt_conf_set_int(confname, 1);
+    dt_conf_set_int(confname, top ? 0 : 1);
   }
 }
 
@@ -1139,6 +1149,7 @@ gboolean dt_session_switch(const gchar *root)
   _session_progress(progress, _("opening session library"), 0.50);
 
   dt_session_after_open(darktable.db);
+  _session_clear_filters();
   dt_upgrade_maker_model(darktable.db);
 
   /* every cache of the previous library is stale, even where imgids repeat */
@@ -1177,6 +1188,11 @@ gboolean dt_session_switch(const gchar *root)
       dt_lib_module_t *module = l->data;
       if(module && module->widget) dt_lib_gui_queue_update(module);
     }
+  /* the rules were cleared in the config; rebuild the rule widgets from it,
+     otherwise the toolbar keeps showing the filter of the library left behind */
+  if(darktable.view_manager->proxy.module_filtering.module)
+    darktable.view_manager->proxy.module_filtering.update(
+      darktable.view_manager->proxy.module_filtering.module);
   _session_progress(progress, _("loading session images"), 0.99);
 
   dt_control_queue_redraw_center();

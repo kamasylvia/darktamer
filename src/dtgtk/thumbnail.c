@@ -445,6 +445,12 @@ static void _thumb_retrieve_margins(dt_thumbnail_t *thumb)
 
 static void _thumb_write_extension(dt_thumbnail_t *thumb)
 {
+  // a cache miss leaves the filename unset until the delayed reload fills it in
+  if(!thumb->filename)
+  {
+    if(thumb->w_ext) gtk_label_set_text(GTK_LABEL(thumb->w_ext), "");
+    return;
+  }
   // fill the file extension label
   const char *ext = thumb->filename + strlen(thumb->filename);
   while(ext > thumb->filename && *ext != '.') ext--;

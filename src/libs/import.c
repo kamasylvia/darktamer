@@ -2266,15 +2266,43 @@ static void _import_from_dialog_run(dt_lib_module_t* self)
       ? g_strdup("")
       : dt_conf_get_path("ui_last/import_last_directory");
 
+    const gboolean skip_imported = dt_conf_get_bool("ui_last/import_select_new");
+    const gboolean check_db = skip_imported && d->import_case != DT_IMPORT_INPLACE;
+    uint32_t skipped = 0;
     for(GList *path = paths; path; path = g_list_next(path))
     {
       GtkTreeIter iter;
       gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)path->data);
       char *fullname;
       gtk_tree_model_get(model, &iter, DT_IMPORT_FILENAME, &fullname, -1);
+      gchar *exists = NULL;
+      gtk_tree_model_get(model, &iter, DT_IMPORT_UI_EXISTS, &exists, -1);
+      gboolean imported = exists && !strcmp(exists, "✔");
+      if(check_db)
+      {
+        guint64 file_time = 0;
+        gtk_tree_model_get(model, &iter, DT_IMPORT_DATETIME, &file_time, -1);
+        const time_t datetime = (time_t)file_time;
+        gchar *basename = g_path_get_basename(fullname);
+        char dtid[DT_DATETIME_EXIF_LENGTH];
+        dt_datetime_unix_to_exif(dtid, sizeof(dtid), &datetime);
+        imported = dt_metadata_already_imported(basename, dtid);
+        g_free(basename);
+      }
+      if(skip_imported && imported)
+      {
+        skipped++;
+        g_free(fullname);
+        g_free(exists);
+        continue;
+      }
       imgs = g_list_prepend(imgs, fullname);
+      g_free(exists);
     }
     g_list_free_full(paths, (GDestroyNotify)gtk_tree_path_free);
+    if(skipped)
+      dt_control_log(ngettext("skipped %d already imported image",
+                             "skipped %d already imported images", skipped), skipped);
 
     if(imgs)
     {

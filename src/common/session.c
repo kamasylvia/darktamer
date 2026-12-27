@@ -1040,6 +1040,60 @@ static void _session_prefetch_thumbs(void)
   sqlite3_finalize(stmt);
 }
 
+static void _delete_tree(const gchar *path)
+{
+  if(!path || !*path) return;
+  if(g_file_test(path, G_FILE_TEST_IS_SYMLINK))
+  {
+    g_unlink(path);
+    return;
+  }
+  if(!g_file_test(path, G_FILE_TEST_IS_DIR))
+  {
+    g_unlink(path);
+    return;
+  }
+  GDir *dir = g_dir_open(path, 0, NULL);
+  if(dir)
+  {
+    const gchar *name;
+    while((name = g_dir_read_name(dir)) != NULL)
+    {
+      gchar *child = g_build_filename(path, name, NULL);
+      _delete_tree(child);
+      g_free(child);
+    }
+    g_dir_close(dir);
+  }
+  g_rmdir(path);
+}
+
+/* a moved session can leave an empty-looking old root behind: the thumbnail
+ * cache may write to its old cachedir before the switch resets it */
+static void _remove_cache_only_root(const gchar *root)
+{
+  if(!root || !g_file_test(root, G_FILE_TEST_IS_DIR)) return;
+  GDir *dir = g_dir_open(root, 0, NULL);
+  if(!dir) return;
+  gboolean only = TRUE;
+  const gchar *name;
+  while((name = g_dir_read_name(dir)) != NULL)
+  {
+    if(!strcmp(name, ".cache") || !strcmp(name, ".DS_Store")) continue;
+    only = FALSE;
+    break;
+  }
+  g_dir_close(dir);
+  if(!only) return;
+  gchar *cache = g_build_filename(root, ".cache", NULL);
+  _delete_tree(cache);
+  g_free(cache);
+  gchar *ds_store = g_build_filename(root, ".DS_Store", NULL);
+  g_unlink(ds_store);
+  g_free(ds_store);
+  g_rmdir(root);
+}
+
 gboolean dt_session_switch(const gchar *root)
 {
   if(_switching) return FALSE;
@@ -1050,6 +1104,7 @@ gboolean dt_session_switch(const gchar *root)
   /* the open session may be renamed on the way: its folder appears once
    * the library is closed and the folder moved */
   gchar *rename_from = NULL, *rename_to = NULL;
+  gchar *moved_from = NULL;
   const gboolean renaming = _pending_rename(&rename_from, &rename_to)
                             && rename_to && !strcmp(rename_to, canonical);
   if(!g_file_test(canonical, G_FILE_TEST_IS_DIR) && !renaming)
@@ -1118,6 +1173,7 @@ gboolean dt_session_switch(const gchar *root)
 
   if(renaming)
   {
+    moved_from = g_strdup(rename_from);
     dt_database_close_library((struct dt_database_t *)darktable.db);
     _apply_pending_rename();
   }
@@ -1135,6 +1191,7 @@ gboolean dt_session_switch(const gchar *root)
     dt_view_manager_init_statements(darktable.view_manager);
     g_free(db);
     g_free(canonical);
+    g_free(moved_from);
     dt_start_backthumbs_crawler();
     _switching = FALSE;
     dt_control_progress_destroy(progress);
@@ -1157,6 +1214,11 @@ gboolean dt_session_switch(const gchar *root)
   dt_image_cache_init();
   dt_mipmap_cache_cleanup();
   dt_mipmap_cache_init();
+  if(moved_from)
+  {
+    _remove_cache_only_root(moved_from);
+    g_free(moved_from);
+  }
   /* hand the memory of the dropped caches back to the system */
 #ifdef __APPLE__
   malloc_zone_pressure_relief(NULL, 0);
@@ -1427,6 +1489,110 @@ gchar *dt_session_rename(const gchar *root, const gchar *name, gboolean *pending
   _rewrite_list(canonical, target);
   g_free(canonical);
   return target;
+}
+
+gchar *dt_session_move(const gchar *root, const gchar *destination, gboolean *pending,
+                       GError **error)
+{
+  if(pending) *pending = FALSE;
+  if(!root || !destination || !*destination)
+  {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "invalid session destination");
+    return NULL;
+  }
+  gchar *canonical = _canonical_root(root);
+  if(!g_file_test(canonical, G_FILE_TEST_IS_DIR))
+  {
+    g_free(canonical);
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "session folder not found");
+    return NULL;
+  }
+  gchar *parent = _canonical_root(destination);
+  if(!g_file_test(parent, G_FILE_TEST_IS_DIR))
+  {
+    g_free(canonical);
+    g_free(parent);
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "destination folder not found");
+    return NULL;
+  }
+  const size_t n = strlen(canonical);
+  if(!strcmp(parent, canonical)
+     || (!strncmp(parent, canonical, n) && parent[n] == G_DIR_SEPARATOR))
+  {
+    g_free(canonical);
+    g_free(parent);
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                "cannot move a session into itself");
+    return NULL;
+  }
+  gchar *base = g_path_get_basename(canonical);
+  gchar *target = g_build_filename(parent, base, NULL);
+  g_free(base);
+  g_free(parent);
+  if(!strcmp(target, canonical))
+  {
+    g_free(target);
+    return canonical;
+  }
+  if(g_file_test(target, G_FILE_TEST_EXISTS))
+  {
+    g_free(target);
+    g_free(canonical);
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS, "a folder with this name already exists");
+    return NULL;
+  }
+
+  if(_active_root && !strcmp(canonical, _active_root))
+  {
+    gchar *pending_file = _config_file("session-pending-rename");
+    gchar *body = g_strdup_printf("%s\n%s\n", canonical, target);
+    g_file_set_contents(pending_file, body, -1, NULL);
+    g_free(body);
+    g_free(pending_file);
+    gchar *db = _db_in_root(canonical);
+    gchar *id = db ? _read_session_id(db) : NULL;
+    _write_last_file(target, id);
+    g_free(id);
+    g_free(db);
+    if(pending) *pending = TRUE;
+    g_free(canonical);
+    return target;
+  }
+
+  if(g_rename(canonical, target) != 0)
+  {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "cannot move session folder: %s",
+                g_strerror(errno));
+    g_free(target);
+    g_free(canonical);
+    return NULL;
+  }
+  _rename_session_db(target);
+  _rewrite_list(canonical, target);
+  g_free(canonical);
+  return target;
+}
+
+void dt_session_forget(const gchar *root)
+{
+  if(!root || !*root) return;
+  gchar *canonical = _canonical_root(root);
+  gchar *list_path = _config_file("sessions.list");
+  gchar *contents = NULL;
+  if(!g_file_get_contents(list_path, &contents, NULL, NULL)) contents = g_strdup("");
+  gchar **lines = g_strsplit(contents, "\n", -1);
+  GString *out = g_string_new(NULL);
+  for(gchar **l = lines; l && *l; l++)
+  {
+    if(!**l || !strcmp(*l, canonical)) continue;
+    g_string_append_printf(out, "%s\n", *l);
+  }
+  g_strfreev(lines);
+  g_free(contents);
+  g_free(list_path);
+  _write_list(out);
+  g_string_free(out, TRUE);
+  g_free(canonical);
 }
 
 /* does dir hold every sampled image file of a film roll? */

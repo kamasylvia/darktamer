@@ -219,6 +219,12 @@ static gchar *_folder_plain_path(const char *text);
 static void _view_popup_menu_onRenameSession(GSimpleAction *action, GVariant *parameter,
                                              gpointer user_data);
 
+static void _view_popup_menu_onMoveSession(GSimpleAction *action, GVariant *parameter,
+                                           gpointer user_data);
+
+static void _view_popup_menu_onDeleteFolder(GSimpleAction *action, GVariant *parameter,
+                                            gpointer user_data);
+
 static void _populate_collect_combo(GtkWidget *w);
 
 static gint _sort_filmroll_by_display_name(gconstpointer a, gconstpointer b)
@@ -685,7 +691,9 @@ static void _view_popup_menu(GtkWidget *treeview,
     {
       { "update", _view_popup_menu_onSearchFilmroll, NULL, NULL },
       { "remove", _view_popup_menu_onRemove,         NULL, NULL },
-      { "rename", _view_popup_menu_onRenameSession,  NULL, NULL }
+      { "rename", _view_popup_menu_onRenameSession,  NULL, NULL },
+      { "move",   _view_popup_menu_onMoveSession,    NULL, NULL },
+      { "delete", _view_popup_menu_onDeleteFolder,   NULL, NULL }
     };
 
     action_group = G_ACTION_GROUP(g_simple_action_group_new());
@@ -703,6 +711,7 @@ static void _view_popup_menu(GtkWidget *treeview,
   // make sense for rows of the open session, whose images are in the database
   gchar *session_root = NULL;
   gboolean other_session = FALSE;
+  gboolean can_delete = FALSE;
   if(dt_session_is_active())
   {
     GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(treeview));
@@ -714,24 +723,39 @@ static void _view_popup_menu(GtkWidget *treeview,
       gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &text, -1);
       gchar *plain = _folder_plain_path(text);
       g_free(text);
-      session_root = dt_session_root_for_folder(plain, NULL);
-      if(session_root && g_strcmp0(session_root, plain))
-        g_clear_pointer(&session_root, g_free);
+      gchar *owner = dt_session_root_for_folder(plain, NULL);
+      if(owner && !g_strcmp0(owner, plain))
+        session_root = g_strdup(owner);
       const size_t n = strlen(dt_session_active_root());
       const gboolean inside = !strncmp(plain, dt_session_active_root(), n)
                               && (!plain[n] || plain[n] == G_DIR_SEPARATOR);
-      other_session = session_root != NULL || !inside;
+      other_session = owner != NULL || !inside;
+      const gboolean active_owner = owner && !g_strcmp0(owner, dt_session_active_root());
+      can_delete = other_session && !active_owner;
+      g_free(owner);
       g_free(plain);
     }
   }
 
   GMenu *menu = g_menu_new();
   if(session_root)
+  {
     g_menu_append(menu, _("rename session..."), "collections.rename");
+    g_menu_append(menu, _("move session..."), "collections.move");
+  }
   if(!other_session)
   {
     g_menu_append(menu, _("update path to files..."), "collections.update");
     g_menu_append(menu, _("remove..."), "collections.remove");
+  }
+  if(can_delete)
+    g_menu_append(menu, session_root ? _("delete session...") : _("delete folder..."),
+                  "collections.delete");
+  if(g_menu_model_get_n_items(G_MENU_MODEL(menu)) == 0)
+  {
+    g_object_unref(menu);
+    g_free(session_root);
+    return;
   }
   g_free(session_root);
 
@@ -2285,6 +2309,128 @@ static void _view_popup_menu_onRenameSession(GSimpleAction *action, GVariant *pa
   }
   gtk_widget_destroy(dialog);
   g_free(root);
+}
+
+static void _view_popup_menu_onMoveSession(GSimpleAction *action, GVariant *parameter,
+                                           gpointer user_data)
+{
+  (void)action; (void)parameter;
+  GtkTreeView *treeview = GTK_TREE_VIEW(user_data);
+  dt_lib_module_t *self = darktable.view_manager->proxy.module_collect.module;
+  if(!self) return;
+  dt_lib_collect_t *d = self->data;
+
+  GtkTreeModel *model = gtk_tree_view_get_model(treeview);
+  GtkTreeIter iter;
+  if(!gtk_tree_selection_get_selected(gtk_tree_view_get_selection(treeview), &model, &iter))
+    return;
+  gchar *text = NULL;
+  gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &text, -1);
+  gchar *plain = _folder_plain_path(text);
+  g_free(text);
+  gchar *root = dt_session_root_for_folder(plain, NULL);
+  g_free(plain);
+  if(!root) return;
+
+  GtkFileChooserNative *chooser = gtk_file_chooser_native_new
+    (_("move session to..."),
+     GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
+     GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, _("_select"), _("_cancel"));
+  gchar *parent = g_path_get_dirname(root);
+  gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), parent);
+  g_free(parent);
+
+  if(gtk_native_dialog_run(GTK_NATIVE_DIALOG(chooser)) == GTK_RESPONSE_ACCEPT)
+  {
+    gchar *destination = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+    if(destination)
+    {
+      gboolean pending = FALSE;
+      GError *error = NULL;
+      gchar *moved = dt_session_move(root, destination, &pending, &error);
+      if(moved)
+      {
+        if(pending)
+          dt_session_request_switch(moved);
+        else
+        {
+          d->view_rule = -1;
+          _lib_collect_gui_update(self);
+        }
+        g_free(moved);
+      }
+      else if(error)
+      {
+        dt_control_log(_("cannot move session: %s"), error->message);
+        g_error_free(error);
+      }
+      g_free(destination);
+    }
+  }
+  g_object_unref(chooser);
+  g_free(root);
+}
+
+static void _view_popup_menu_onDeleteFolder(GSimpleAction *action, GVariant *parameter,
+                                            gpointer user_data)
+{
+  (void)action; (void)parameter;
+  GtkTreeView *treeview = GTK_TREE_VIEW(user_data);
+  dt_lib_module_t *self = darktable.view_manager->proxy.module_collect.module;
+  if(!self) return;
+  dt_lib_collect_t *d = self->data;
+
+  GtkTreeModel *model = gtk_tree_view_get_model(treeview);
+  GtkTreeIter iter;
+  if(!gtk_tree_selection_get_selected(gtk_tree_view_get_selection(treeview), &model, &iter))
+    return;
+  gchar *text = NULL;
+  gtk_tree_model_get(model, &iter, DT_LIB_COLLECT_COL_PATH, &text, -1);
+  gchar *plain = _folder_plain_path(text);
+  g_free(text);
+  gchar *owner = dt_session_root_for_folder(plain, NULL);
+  const gboolean is_session = owner && !g_strcmp0(owner, plain);
+  if(owner && dt_session_is_active()
+     && !g_strcmp0(owner, dt_session_active_root()))
+  {
+    dt_control_log(_("cannot delete the open session"));
+    g_free(owner);
+    g_free(plain);
+    return;
+  }
+
+  GtkWidget *dialog = gtk_message_dialog_new(
+    GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
+    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+    GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
+    is_session ? _("delete session?") : _("delete folder?"));
+  gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+                                           "%s\n\n%s", plain,
+                                           _("this cannot be undone."));
+  gtk_dialog_add_button(GTK_DIALOG(dialog), _("_cancel"), GTK_RESPONSE_CANCEL);
+  gtk_dialog_add_button(GTK_DIALOG(dialog), _("_delete"), GTK_RESPONSE_ACCEPT);
+  gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+
+  if(dt_gui_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
+  {
+    GFile *file = g_file_new_for_path(plain);
+    GError *error = NULL;
+    if(!g_file_trash(file, NULL, &error))
+    {
+      dt_control_log(_("cannot delete folder: %s"), error ? error->message : _("unknown error"));
+      if(error) g_error_free(error);
+    }
+    else
+    {
+      if(is_session) dt_session_forget(plain);
+      d->view_rule = -1;
+      _lib_collect_gui_update(self);
+    }
+    g_object_unref(file);
+  }
+  gtk_widget_destroy(dialog);
+  g_free(owner);
+  g_free(plain);
 }
 
 static void _tree_view(dt_lib_collect_rule_t *dr)

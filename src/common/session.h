@@ -93,6 +93,18 @@ gchar *dt_session_root_for_folder(const gchar *folder, const gchar *limit);
 gchar *dt_session_rename(const gchar *root, const gchar *name, gboolean *pending,
                          GError **error);
 
+/* move a session folder to "<destination>/<basename>" and update the session
+ * list. destination must be an existing folder. the open session is moved
+ * after its database closes: the move is recorded and pending is set TRUE,
+ * then dt_session_request_switch(target) closes the library, moves the folder
+ * and opens it again. returns the new root, or NULL with error set */
+gchar *dt_session_move(const gchar *root, const gchar *destination, gboolean *pending,
+                       GError **error);
+
+/* remove root from the remembered session list; used after a session folder
+ * is deleted from disk */
+void dt_session_forget(const gchar *root);
+
 /* film rolls below root whose folder vanished from disk, repointed to a
  * renamed directory that holds their files. returns TRUE when the database
  * changed */
